@@ -31,15 +31,10 @@
         <!-- Linux/macOS 运行库（FreeRDP/X11/ffmpeg 等）放在同级资源制品
              utils-support-resource-rdp，与本模块并列部署、不构成依赖关系；
              本模块只保留最小的 librdpj 动态库与 rdpj.index。 -->
-        <!-- JNA（JDK 25 侧调度的中间态：不再需要 Panama/FFM） -->
+        <!-- JNA 基础桥接：Memory/Pointer/Platform/Native 均来自 jna，不依赖 jna-platform -->
         <dependency>
             <groupId>net.java.dev.jna</groupId>
             <artifactId>jna</artifactId>
-            <version>${jna.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>net.java.dev.jna</groupId>
-            <artifactId>jna-platform</artifactId>
             <version>${jna.version}</version>
         </dependency>
     </dependencies>

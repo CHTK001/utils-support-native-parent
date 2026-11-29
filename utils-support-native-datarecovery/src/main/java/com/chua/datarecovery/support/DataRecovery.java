@@ -23,8 +23,8 @@ import java.util.concurrent.CompletableFuture;
  * 编译进了二进制。改包名会导致原生方法无法解析（UnsatisfiedLinkError），
  * 除非同步重建 4 平台 Rust 库。</p>
  *
- * <p>本文件原位于 {@code utils-support-datarecovery-starter}，为让 JNI 绑定与动态库
- * 同住而迁入本模块；因全限定名保持不变，调用方无需改动。</p>
+ * <p>本模块自带 JNI 绑定与四平台动态库，{@code com.chua.datarecovery.support} 属原生库约定的
+ * 包名，不要把本类迁出该包（迁包等于改原生产物）。</p>
  *
  * <h3>success 字段的口径（重要）</h3>
  * <p>原生 {@code ScanResultJson.success} 与 {@code message} 是<b>硬编码</b>的

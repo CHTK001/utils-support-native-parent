@@ -107,18 +107,21 @@ powershell -File build.ps1     # Windows
 ## Java 侧接入
 
 FFM 绑定类在本模块：`com.chua.nativeimageopt.support.ImageOptBridge`。
+本模块的 `NativeImageOptSpi` 实现公共 `ImageOptSpi`；消费方通过 `NativeServices`
+查找该契约，不需要把原生实现加入宿主 Maven 依赖。普通 jar 仍可用于明确需要静态装配的场景。
 
 ```java
-if (!ImageOptBridge.isLoaded()) {
-    // 动态库缺失，业务侧应降级，不要抛异常
-    return ImageOptBridge.getLoadError();
+ImageOptSpi imageOpt = NativeServices.get(ImageOptSpi.class);
+if (imageOpt == null) {
+    // 未安装或不可用，继续使用消费方已有的 Java 实现
+    return;
 }
-byte[] zlib = ImageOptBridge.zlibCompress(bytes, 12);
-ImageOptBridge.Quantized q = ImageOptBridge.quantize(rgba, w, h, 256, 100, 4);
+byte[] zlib = imageOpt.zlibCompress(bytes, 12);
+ImageOptSpi.Quantized q = imageOpt.quantize(rgba, w, h, 256, 100, 4);
 ```
 
-SPI 适配类在 `utils-support-image-starter`（与 `TurboJpegBridge` / `TurboJpegImageEncoder`
-的分工一致——桥接类放 native 模块，实现接口的类放消费方模块，避免循环依赖）：
+图片压缩引擎的适配类在 `utils-support-image-starter`：它们经公共 `ImageOptSpi`
+调用 native 模块，不直接引用原生桥。原生契约实现 `NativeImageOptSpi` 留在本模块。
 
 | Java 类 | 实现接口 | `@Spi` order |
 |---|---|---|
@@ -127,6 +130,27 @@ SPI 适配类在 `utils-support-image-starter`（与 `TurboJpegBridge` / `TurboJ
 
 纯 Java 兜底实现注册的 order 是 `-100`，因此只要动态库加载成功就会被自动顶替，
 加载失败时 `available()` 返回 `false`，`CompressionEngines` 自动回退。**功能在任何环境都可用。**
+
+## 通过 OSGi 按需安装
+
+在 native 仓库根目录执行：
+
+```text
+mvn -o -pl utils-support-native-imageopt -Posgi clean package -DskipTests
+```
+
+产物为 `utils-support-native-imageopt-4.0.0.43-osgi.jar`，符号名 `native-imageopt-spi`，
+在插件管理中上传并启动。普通 Maven jar 的坐标不变。扩展包包含本模块实现、四平台原生资源
+和标准 `META-INF/extensions/com.chua.common.support.nativeapi.ImageOptSpi` 索引，
+不复制公共契约，不嵌入宿主日志库。`NativeLoader` 从 `ImageOptBridge` 自身类加载器读取资源。
+
+宿主需提供公共 SPI 契约及日志库，并启用 OSGi server 和 SPI 发布器。发布器版本需包含
+`HostSpiRegistryBridge`，才能让业务侧 `NativeServices.get(ImageOptSpi.class)` 取得同一实现。
+持久化安装需要稳定的 storage 目录与 `plugin.osgi.storage-clean=none`。
+运行时使用 JDK 25，并允许 FFM 原生访问；未安装、停止或卸载后消费方继续走既有 Java 兜底。
+
+验收不能只看 ACTIVE：必须实际压缩并用 JDK Inflater 还原字节，检查量化索引和调色板，
+再验证停止、同版本升级、重启保留及卸载后的宿主能力视图。
 
 ## GraalVM
 

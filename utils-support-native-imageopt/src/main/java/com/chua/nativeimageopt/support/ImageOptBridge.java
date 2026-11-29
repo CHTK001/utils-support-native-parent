@@ -159,6 +159,7 @@ public final class ImageOptBridge {
         try {
             Path targetDir = NativeUtils.tempRoot().resolve(LIBRARY_NAME);
             NativeLoader.of(LIBRARY_NAME)
+                    .from(ImageOptBridge.class.getClassLoader())
                     .toTarget(targetDir)
                     // 不能用 LIBRARY_NAME + "*"：Unix 侧资源名为 lib<name>.{so,dylib}，
                     // 带 lib 前缀，锚定正则匹配不到，会导致 Linux/macOS 加载失败

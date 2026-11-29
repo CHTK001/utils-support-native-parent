@@ -19,7 +19,7 @@ FreeRDP 3.x），在主机侧连出到 RDP 服务器，远端桌面按帧推送�
 utils-support-native-rdp/
 ├── build.sh                          # Linux/macOS 构建（gcc/clang，自动探测 pkg-config）
 ├── build.bat                         # Windows 构建（MSVC cl.exe，依赖 vcpkg）
-├── pom.xml                           # jna / jna-platform + utils-support-common-starter
+├── pom.xml                           # jna + utils-support-common-starter（SPI 契约）
 └── src/main
     ├── c/rdpj/
     │   ├── rdpj-win32.c              # 打出现行 rdpj.dll 的源码（Windows + FreeRDP 静态链接）
@@ -90,6 +90,9 @@ FreeRDP，部署机需具备对应的 `libfreerdp3` / `libfreerdp-client3` / `li
 
 该 bundle 包含本模块的实现、原生资源与隔离的 JNA；不打包公共 SPI 契约，
 由宿主提供 `RdpNativeSpi`。`META-INF/extensions` 索引用于宿主 OSGi SPI 发布器注册及撤销实现。
+宿主只依赖 SPI 契约，RDP 的实现和原生资源通过该扩展包按需安装，不在宿主 POM 中加入
+`utils-support-native-rdp`。本模块只使用基础 `jna`，不声明或嵌入未使用的 `jna-platform`；
+Windows DLL 搜索目录设置由 `RdpjBridge` 内现有的最小 `Kernel32` 绑定完成。
 宿主需要启用 `plugin.osgi.server.enabled`，并保留默认开启的 SPI 发布器。
 宿主部署包必须包含 `HostSpiRegistryBridge` 及调用它的 `BundleSpiAutoPublisher`；
 旧发布器只能让 shell 的 `invoke` 看到服务，业务侧 `NativeServices.get(...)` 仍会判定未部署。
@@ -130,11 +133,12 @@ Java 侧通过 `/ws/ms/server/terminal/rdp` 创建 WebSocket 连接后交互。
 
 ```
 utils-support-native-rdp 4.0.0.43
-├── jna 5.19.1 + jna-platform 5.19.1（使用方若声明更低版本，以使用方为准）
-└── utils-support-common-starter（原生库抽取/加载工具 NativeLoader / NativeUtils）
+├── jna 5.19.1（基础桥接；无 jna-platform）
+└── utils-support-common-starter（RdpNativeSpi 与 @Spi 契约）
 ```
 
 Linux/macOS 运行库由同级资源制品 `utils-support-resource-rdp` 提供（并列部署，非依赖）。
 
-使用方：`spring-support-parent-starter` 的 `spring-support-server-starter`，
-依赖版本由该模块 `pom.xml` 的 `native.rdp.version` 指定（独立于 `utils.version`）。
+使用方：`spring-support-parent-starter` 的 `spring-support-server-starter` 通过
+`utils-support-common-starter` 中的 `RdpNativeSpi` 契约获取运行时实现，
+不声明 RDP 实现的 Maven 依赖。OSGi 扩展包的版本由本仓父 POM 管理。
