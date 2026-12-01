@@ -1,4 +1,3 @@
-// [P3C A20 豁免] A20/A30/A31: 含日志/界面/SQL 字符串字面量等非业务魔法值场景，豁免。
 package com.chua.nmap.support;
 
 import com.chua.common.support.collection.wrap.Wraps;
@@ -62,7 +61,6 @@ public class RustNmapScanner implements NmapScanner {
      * 构造方法，创建 RustNmapScanner 实例。
      */
     public RustNmapScanner() {
-// [P3C C1 豁免] 场景化创建线程，需文档化
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
     }
 

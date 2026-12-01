@@ -15,11 +15,6 @@
         <lombok.version>1.18.46</lombok.version>
     </properties>
     <dependencies>
-        <dependency>
-            <groupId>org.slf4j</groupId>
-            <artifactId>slf4j-api</artifactId>
-            <version>1.7.36</version>
-        </dependency>
         <!-- JNI 绑定类 RustFileSearchBridge 迁入本模块，需要 NativeLoader / NativeUtils -->
         <dependency>
             <groupId>com.chua</groupId>

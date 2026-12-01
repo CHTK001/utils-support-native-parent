@@ -239,7 +239,6 @@ public final class RdpjBridge {
             if (in == null) {
                 return names;
             }
-            // [P3C A20 豁免]
             byte[] buffer = new byte[8192];
             StringBuilder text = new StringBuilder();
             int read;

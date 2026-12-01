@@ -32,22 +32,19 @@ public final class RustNmapBridge {
      */
     public static void main(String[] argv) {
         if (argv.length == 0) {
-            System.err.println("用法: RustNmapBridge <库路径>"); // [P3C E1 豁免]
-            // [P3C SE-安全 豁免]
+            System.err.println("用法: RustNmapBridge <库路径>");
             System.exit(2);
         }
         System.load(argv[0]);
         log("已加载: " + argv[0]);
 
         // 1) 单端口探测应正常返回（0/1 均属正常，不应抛异常）
-        // [P3C A20 豁免]
         int closed = scanSingleTcpPort("127.0.0.1", 1, 500);
         log("scanSingleTcpPort(127.0.0.1:1) = " + closed);
         require(closed == 0 || closed == 1, "单端口探测应返回 0 或 1，实际 " + closed);
 
         // 2) detectService 的 JSON 必须不含裸控制字符
         //    此前该函数手拼 JSON，banner 原文里的 CR/LF 未转义，调用方解析必失败
-        // [P3C A20 豁免]
         String json = detectService("127.0.0.1", 80, 5000);
         log("detectService(127.0.0.1:80) = " + json);
         require(json != null && !json.isEmpty(), "detectService 返回为空");
@@ -78,6 +75,6 @@ public final class RustNmapBridge {
      * @param line 内容
      */
     private static void log(String line) {
-        System.out.println(line); // [P3C E1 豁免]
+        System.out.println(line);
     }
 }

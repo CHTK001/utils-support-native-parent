@@ -73,7 +73,7 @@ public final class JnaFileSearchBridge {
     private static volatile Throwable loadError;
 
     /**
-     * glob -> 正则 编译缓存：同一 glob 模式反复搜索时避免重复 Pattern.compile [P3C]
+     * glob -> 正则 编译缓存：同一 glob 模式反复搜索时避免重复 Pattern.compile
      */
     private static final Map<String, Pattern> GLOB_PATTERN_CACHE = new ConcurrentHashMap<>();
 
@@ -426,7 +426,7 @@ public final class JnaFileSearchBridge {
      * @return 正则
      */
     private static Pattern globToPattern(String glob) {
-        // [P3C] 同一 glob 模式只编译一次，避免每次搜索都重复 Pattern.compile
+        // 同一 glob 模式只编译一次，避免每次搜索都重复 Pattern.compile
         return GLOB_PATTERN_CACHE.computeIfAbsent(glob, JnaFileSearchBridge::compileGlobToRegex);
     }
 
