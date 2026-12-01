@@ -40,6 +40,7 @@
         <module>utils-support-native-rdp</module>
         <module>utils-support-native-papersharp</module>
         <module>utils-support-native-anydoc</module>
+        <module>utils-support-native-cmd</module>
 </modules>
 
     <repositories>

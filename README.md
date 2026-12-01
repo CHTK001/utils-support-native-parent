@@ -7,6 +7,7 @@
 | 模块 | 说明 | JDK | 被以下模块声明依赖 |
 |---|---|---|---|
 | `utils-support-native-anydoc` | anydoc 文档解析（doc/docx/pdf/ppt/pptx/rtf/epub/xlsx/csv 等 14 种 → Markdown，C-ABI + FFM） | **25** | 无 |
+| `utils-support-native-cmd` | 命令会话 native 执行器（进程/会话/整树终止，C-ABI + FFM，SPI 名 `native`） | **25** | 无（按需直接引用） |
 | `utils-support-native-cuda` | CUDA 运行时库（cudart/cublas/cudnn）环境检测与自动安装 | 1.8 | 无 |
 | `utils-support-native-datarecovery` | 数据恢复 Rust native 库（JNI） | 1.8 | 无（原装配壳 `utils-support-datarecovery-starter` 已删除，宿主按坐标直接引用本模块） |
 | `utils-support-native-ffmpeg` | FFmpeg RTMP native 库（JNI，`RegisterNatives`） | 1.8 | `utils-support-ffmpeg-rust-starter` |
@@ -34,6 +35,7 @@
 | 模块 | windows-x86_64 | linux-x86_64 | darwin-x86_64 | darwin-aarch64 | 构建入口 |
 |---|---|---|---|---|---|
 | anydoc | ✅ | ✅ | ✅ | ✅ | `native-anydoc.yml` |
+| cmd | ✅ | CI 回填 | CI 回填 | CI 回填 | `native-cmd.yml` |
 | datarecovery | ✅ | ✅ | ✅ | ✅ | `native-datarecovery.yml` |
 | ffmpeg | ✅ | ✅ | ✅ | ✅ | `native-matrix.yml` |
 | filesearch | ✅ | ✅ | ✅ | ✅ | `native-filesearch.yml` |

@@ -1,0 +1,345 @@
+name: native-cmd
+
+# chua_native_cmd 四平台交叉编译。
+#
+# 产物回填到分支 build/native-cmd-artifacts，由维护者合并到 main。
+# 本工作流只构建 Rust 动态库并做导出/架构/真实会话冒烟；Java 侧由
+# native-java-compile 工作流编译（依赖已包含会话契约的 common-starter）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_back:
+        description: '构建通过后把产物提交回仓库（默认否）'
+        required: false
+        type: boolean
+        default: false
+  push:
+    paths:
+      - 'utils-support-native-cmd/**'
+      - '.github/workflows/native-cmd.yml'
+  pull_request:
+    paths:
+      - 'utils-support-native-cmd/**'
+      - '.github/workflows/native-cmd.yml'
+
+concurrency:
+  group: native-cmd-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-2022
+            bos: windows
+            arch: x86_64
+            lib: chua_native_cmd.dll
+            python: python
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+            bos: linux
+            arch: x86_64
+            lib: libchua_native_cmd.so
+            python: python3
+          - platform: darwin-x86_64
+            os: macos-15
+            bos: darwin
+            arch: x86_64
+            lib: libchua_native_cmd.dylib
+            python: python3
+          - platform: darwin-aarch64
+            os: macos-15
+            bos: darwin
+            arch: aarch64
+            lib: libchua_native_cmd.dylib
+            python: python3
+    name: native-cmd / ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          R="utils-support-native-cmd/src/main/rust"
+          chmod +x "$R/build.sh"
+          "$R/build.sh" "${{ matrix.bos }}" "${{ matrix.arch }}" release
+
+      - name: Verify artifact exists
+        run: |
+          D="utils-support-native-cmd/src/main/resources/native/${{ matrix.platform }}"
+          EXPECT="${{ matrix.lib }}"
+          test -f "$D/$EXPECT" || { echo "missing artifact: $D/$EXPECT"; ls -la "$D" || true; exit 1; }
+          ls -la "$D/$EXPECT"
+          echo "LIB_PATH=$D/$EXPECT" >> "$GITHUB_ENV"
+
+      - name: Check exports
+        # 能 dlopen 的平台直接让动态链接器解析每个符号；darwin-x86_64 在 arm64
+        # runner 上无法加载异架构 dylib，回退到二进制 token 扫描（Mach-O 的
+        # 导出名带一个前导下划线，扫描匹配的是不带下划线的基名）。
+        run: |
+          "${{ matrix.python }}" -X utf8 - "$LIB_PATH" <<'PY'
+          import ctypes
+          import subprocess
+          import sys
+
+          path = sys.argv[1]
+          expected = """cmd_native_version cmd_native_open cmd_native_read cmd_native_wait
+          cmd_native_close cmd_native_state cmd_native_exit_code cmd_native_pid
+          cmd_native_tree_alive cmd_native_timed_out cmd_native_last_error
+          cmd_native_free_string cmd_native_dispose cmd_native_shutdown
+          cmd_native_session_count""".split()
+
+          try:
+              lib = ctypes.CDLL(path)
+          except OSError as exc:
+              print(f"dlopen skipped ({exc}); falling back to symbol table / byte scan")
+              symbols = set()
+              try:
+                  nm = subprocess.check_output(["nm", "-g", "--defined-only", path],
+                                               text=True, stderr=subprocess.DEVNULL)
+                  for line in nm.splitlines():
+                      parts = line.split()
+                      if parts:
+                          symbols.add(parts[-1].lstrip("_"))
+              except Exception as nm_error:
+                  print(f"nm unavailable ({nm_error}); using byte scan")
+                  data = open(path, "rb").read()
+                  symbols = {name for name in expected if name.encode() in data}
+              missing = [name for name in expected if name not in symbols]
+              if missing:
+                  print("ASSERT FAIL missing exports:", missing)
+                  sys.exit(1)
+              print(f"ASSERT ok   {len(expected)} exports present (symbol table)")
+              sys.exit(0)
+
+          missing = [name for name in expected if not hasattr(lib, name)]
+          if missing:
+              print("ASSERT FAIL missing exports:", missing)
+              sys.exit(1)
+          print(f"ASSERT ok   {len(expected)} exports resolvable")
+          PY
+
+      - name: Check architecture
+        run: |
+          file "$LIB_PATH"
+          case "${{ matrix.platform }}" in
+            windows-x86_64) NEED_PAT='PE32\+.*x86-64' ;;
+            linux-x86_64)   NEED_PAT='ELF 64-bit.*x86-64' ;;
+            darwin-x86_64)  NEED_PAT='Mach-O 64-bit.*x86_64' ;;
+            darwin-aarch64) NEED_PAT='Mach-O 64-bit.*arm64' ;;
+            *) echo "ASSERT FAIL 未定义平台 ${{ matrix.platform }} 的期望架构"; exit 1 ;;
+          esac
+          file "$LIB_PATH" | grep -qE "$NEED_PAT" \
+            || { echo "ASSERT FAIL architecture mismatch, expected /$NEED_PAT/"; exit 1; }
+          echo "ASSERT ok   architecture /$NEED_PAT/"
+
+      - name: Runtime smoke (real session + tree)
+        if: matrix.platform != 'darwin-x86_64'
+        # 真正拉起进程：echo、stdin、超时、整树终止四条链路都走一遍。
+        # Windows 用 cmd.exe，Unix 用 /bin/sh；断言只看业务结果。
+        run: |
+          "${{ matrix.python }}" -X utf8 - "$LIB_PATH" <<'PY'
+          import ctypes
+          import os
+          import sys
+          import time
+
+          path = sys.argv[1]
+          lib = ctypes.CDLL(path)
+          lib.cmd_native_version.restype = ctypes.c_void_p
+          lib.cmd_native_open.restype = ctypes.c_int64
+          lib.cmd_native_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int64,
+                                          ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int64,
+                                          ctypes.c_int, ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64]
+          lib.cmd_native_read.restype = ctypes.c_int
+          lib.cmd_native_read.argtypes = [ctypes.c_int64, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64]
+          lib.cmd_native_wait.restype = ctypes.c_int
+          lib.cmd_native_wait.argtypes = [ctypes.c_int64, ctypes.c_int64]
+          lib.cmd_native_close.restype = ctypes.c_int
+          lib.cmd_native_close.argtypes = [ctypes.c_int64, ctypes.c_int]
+          lib.cmd_native_exit_code.restype = ctypes.c_int
+          lib.cmd_native_exit_code.argtypes = [ctypes.c_int64]
+          lib.cmd_native_timed_out.restype = ctypes.c_int
+          lib.cmd_native_timed_out.argtypes = [ctypes.c_int64]
+          lib.cmd_native_tree_alive.restype = ctypes.c_int
+          lib.cmd_native_tree_alive.argtypes = [ctypes.c_int64]
+          lib.cmd_native_last_error.restype = ctypes.c_void_p
+          lib.cmd_native_free_string.argtypes = [ctypes.c_void_p]
+          lib.cmd_native_dispose.argtypes = [ctypes.c_int64]
+          lib.cmd_native_shutdown.restype = None
+          lib.cmd_native_session_count.restype = ctypes.c_int
+
+          failures = 0
+
+          def check(name, condition, detail=""):
+              global failures
+              print(("ASSERT ok   " if condition else "ASSERT FAIL ") + name + (" " + str(detail) if detail else ""))
+              if not condition:
+                  failures += 1
+
+          def take_string(pointer):
+              if not pointer:
+                  return ""
+              value = ctypes.string_at(pointer).decode("utf-8", "replace")
+              lib.cmd_native_free_string(pointer)
+              return value
+
+          def open_session(program, args, stdin=None, timeout_ms=0):
+              args_blob = b"\0".join(a.encode("utf-8") for a in args)
+              stdin_blob = stdin
+              handle = lib.cmd_native_open(program.encode("utf-8"), args_blob, len(args_blob),
+                                           None, b"", 0, 1,
+                                           stdin_blob, len(stdin_blob) if stdin_blob is not None else 0,
+                                           timeout_ms)
+              if handle <= 0:
+                  raise RuntimeError("open failed: " + take_string(lib.cmd_native_last_error()))
+              return handle
+
+          def read_all(handle, stderr=0):
+              buf = ctypes.create_string_buffer(8192)
+              chunks = []
+              while True:
+                  count = lib.cmd_native_read(handle, stderr, buf, 8192)
+                  if count <= 0:
+                      break
+                  chunks.append(buf.raw[:count])
+              return b"".join(chunks)
+
+          windows = os.name == "nt"
+          shell = "cmd.exe" if windows else "/bin/sh"
+          flag = "/c" if windows else "-c"
+
+          print("version:", take_string(lib.cmd_native_version()))
+
+          handle = open_session(shell, [flag, "echo native-cmd-smoke"])
+          output = read_all(handle)
+          lib.cmd_native_wait(handle, 10000)
+          check("echo output", b"native-cmd-smoke" in output, output)
+          check("echo exit code", lib.cmd_native_exit_code(handle) == 0)
+          lib.cmd_native_close(handle, 0)
+          lib.cmd_native_dispose(handle)
+
+          handle = open_session(shell, [flag, "more" if windows else "cat"], stdin=b"alpha\nbeta\n")
+          output = read_all(handle)
+          lib.cmd_native_wait(handle, 10000)
+          check("stdin content", b"alpha" in output and b"beta" in output, output)
+          lib.cmd_native_close(handle, 0)
+          lib.cmd_native_dispose(handle)
+
+          timeout_cmd = "ping -n 30 127.0.0.1" if windows else "sleep 30"
+          handle = open_session(shell, [flag, timeout_cmd], timeout_ms=300)
+          lib.cmd_native_wait(handle, 10000)
+          check("timeout marked", lib.cmd_native_timed_out(handle) == 1)
+          lib.cmd_native_close(handle, 0)
+          lib.cmd_native_dispose(handle)
+
+          tree_cmd = ("start /b ping -n 30 127.0.0.1 >NUL & ping -n 2 127.0.0.1 >NUL"
+                      if windows else "sleep 30 >/dev/null 2>&1 & sleep 1")
+          handle = open_session(shell, [flag, tree_cmd])
+          lib.cmd_native_wait(handle, 10000)
+          check("tree alive after child exit", lib.cmd_native_tree_alive(handle) == 1)
+          lib.cmd_native_close(handle, 0)
+          gone = False
+          for _ in range(50):
+              if lib.cmd_native_tree_alive(handle) == 0:
+                  gone = True
+                  break
+              time.sleep(0.1)
+          check("tree gone after close", gone)
+          lib.cmd_native_dispose(handle)
+
+          lib.cmd_native_shutdown()
+          check("sessions released", lib.cmd_native_session_count() == 0)
+
+          print("NATIVE_CMD_SMOKE_FAILURES=" + str(failures))
+          if failures:
+              sys.exit(1)
+          print("NATIVE_CMD_SMOKE_OK")
+          PY
+
+      - name: Stage artifact for upload
+        run: |
+          M="utils-support-native-cmd"
+          P="${{ matrix.platform }}"
+          rm -rf stage
+          mkdir -p "stage/$M/native/$P"
+          cp "$LIB_PATH" "stage/$M/native/$P/"
+          ls -la "stage/$M/native/$P"
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-cmd-${{ matrix.platform }}
+          path: stage
+          if-no-files-found: error
+
+  collect:
+    name: commit artifacts back
+    needs: build
+    if: >-
+      always()
+      && (github.event_name == 'push'
+          || (github.event_name == 'workflow_dispatch' && inputs.commit_back))
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+          merge-multiple: true
+      - name: Report outcome
+        run: |
+          {
+            echo "### native-cmd 产物"
+            echo '```'
+            find dl -name '*.so' -o -name '*.dylib' -o -name '*.dll' 2>/dev/null | sed 's#^dl/##' || true
+            echo '```'
+            echo ""
+            echo "build job: ${{ needs.build.result }}；产物推送到分支 \`build/native-cmd-artifacts\`，请维护者合并回 main。"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Place artifacts and push branch
+        env:
+          ARTIFACT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          set +o pipefail
+          LOG="$RUNNER_TEMP/commit.log"
+          BRANCH="build/native-cmd-artifacts"
+          {
+            for d in dl/*/; do
+              [ -d "$d" ] || continue
+              M=$(basename "$d")
+              [ -d "$d/native" ] || continue
+              mkdir -p "$M/src/main/resources"
+              cp -R "$d/native" "$M/src/main/resources/"
+            done
+            echo "== 待提交产物 =="
+            git status --porcelain -- 'utils-support-native-cmd/src/main/resources/native'
+            git config user.name "github-actions[bot]"
+            git config user.email "actions@users.noreply.github.com"
+            if git diff --quiet -- 'utils-support-native-cmd/src/main/resources/native' \
+               && [ -z "$(git ls-files --others --exclude-standard 'utils-support-native-cmd/src/main/resources/native')" ]; then
+              echo "产物与仓库一致，无需提交"
+              exit 0
+            fi
+            git add 'utils-support-native-cmd/src/main/resources/native'
+            git commit -m "build(native-cmd): 四平台产物"
+            git push --force "https://x-access-token:${ARTIFACT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+              "HEAD:refs/heads/$BRANCH"
+          } 2>&1 | tee "$LOG"
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            msg=$(tail -c 1200 "$LOG" | tr -d '\r' | tr '\n' '%0A')
+            echo "::error title=回填失败（exit $code）::$msg"
+            exit "$code"
+          fi
+          echo "产物已推送到 $BRANCH，等待维护者合并"

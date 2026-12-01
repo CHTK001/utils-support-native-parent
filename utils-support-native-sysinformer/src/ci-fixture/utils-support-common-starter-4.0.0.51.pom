@@ -14,7 +14,6 @@
     <description>核心基础包：工具类、接口、SPI</description>
     <properties>
         <maven.compiler.parameters>true</maven.compiler.parameters>
-        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
     <build>
         <plugins>
@@ -76,12 +75,6 @@
             <version>${project.version}</version>
         </dependency>
         <dependency>
-            <groupId>org.projectlombok</groupId>
-            <artifactId>lombok</artifactId>
-            <version>${lombok.version}</version>
-            <scope>provided</scope>
-        </dependency>
-        <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
         </dependency>
@@ -92,11 +85,8 @@
         <!--
             Eclipse Collections：collection.wrap 包的默认集合后端（降低内存）。
             作为普通依赖引入，保证默认可解析；若下游显式排除，后端 SPI 会自动回退 JDK 实现。
+            api 由 eclipse-collections 传递提供，无需重复声明。
         -->
-        <dependency>
-            <groupId>org.eclipse.collections</groupId>
-            <artifactId>eclipse-collections-api</artifactId>
-        </dependency>
         <dependency>
             <groupId>org.eclipse.collections</groupId>
             <artifactId>eclipse-collections</artifactId>

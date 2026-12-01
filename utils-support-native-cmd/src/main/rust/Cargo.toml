@@ -1,0 +1,18 @@
+[package]
+name = "chua-native-cmd"
+version = "0.1.0"
+edition = "2021"
+description = "Native process/session executor for com.chua.common.support.lang.cmd"
+
+[lib]
+name = "chua_native_cmd"
+crate-type = ["cdylib"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+# 保留符号表：darwin-x86_64 在 arm64 runner 上无法 dlopen，CI 用 nm 校验导出。
+strip = "debuginfo"
