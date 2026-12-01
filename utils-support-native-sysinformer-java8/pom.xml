@@ -18,10 +18,9 @@
     </description>
 
     <properties>
-        <!-- 与 filesearch-java8 保持一致的三件套版本 -->
+        <!-- 与 filesearch-java8 保持一致的版本 -->
         <jna.version>5.14.0</jna.version>
         <slf4j.version>1.7.36</slf4j.version>
-        <lombok.version>1.18.46</lombok.version>
     </properties>
 
     <dependencies>
@@ -63,18 +62,9 @@
                     <release>8</release>
                     <encoding>UTF-8</encoding>
                     <compilerArgs>
-                        <!-- 构建 JDK 为 25，需显式启用注解处理 -->
-                        <arg>-proc:full</arg>
                         <!-- 抑制"源/目标值 8 已过时"的 options 告警 -->
                         <arg>-Xlint:-options</arg>
                     </compilerArgs>
-                    <annotationProcessorPaths>
-                        <path>
-                            <groupId>org.projectlombok</groupId>
-                            <artifactId>lombok</artifactId>
-                            <version>${lombok.version}</version>
-                        </path>
-                    </annotationProcessorPaths>
                 </configuration>
             </plugin>
         </plugins>
