@@ -1,0 +1,3 @@
+# chuaiperf 动态库清单
+# CI 构建后由 native-<模块>-native-artifacts 分支回填到本目录
+libchuaiperf.so

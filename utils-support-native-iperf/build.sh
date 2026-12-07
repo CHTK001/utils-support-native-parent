@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+#
+# Build the iPerf C bridge (chuaiperf) for Linux / macOS.
+#
+#   ./build.sh                       # 自动获取 iperf 3.16 源码后构建当前平台
+#   ./build.sh --iperf /path/src     # 使用已有 iperf 源码目录（src/*.c + *.h 同级）
+#   ./build.sh --clean               # 删除已放入 native/<platform>/ 的产物
+#   ./build.sh --offline             # 不自动下载（必须 --iperf）
+#
+# Output:
+#   src/main/resources/native/linux-x86_64/libchuaiperf.so
+#   src/main/resources/native/darwin-<arch>/libchuaiperf.dylib
+set -euo pipefail
+
+NAME="chuaiperf"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SRC="$ROOT/src/main/c/iperf"
+RES="$ROOT/src/main/resources/native"
+
+OPTION_IPERF=""
+OPTION_CLEAN=0
+OPTION_OFFLINE=0
+
+usage() {
+  echo "Usage: ./build.sh [options]"
+  echo "  --iperf DIR   iperf 源码 checkout 目录（含 src/）"
+  echo "  --clean       remove generated native/<platform>/ libraries"
+  echo "  --offline     never download iperf source (requires --iperf)"
+  echo "  -h, --help    show this help"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --iperf)
+      [ $# -ge 2 ] || { echo "missing --iperf path" >&2; exit 2; }
+      OPTION_IPERF="$2"; shift 2 ;;
+    --iperf=*)
+      OPTION_IPERF="${1#--iperf=}"; shift ;;
+    --clean)
+      OPTION_CLEAN=1; shift ;;
+    --offline)
+      OPTION_OFFLINE=1; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    *)
+      echo "unknown argument: $1" >&2; usage; exit 2 ;;
+  esac
+done
+
+if [ "$OPTION_CLEAN" -eq 1 ]; then
+  echo "== remove generated native libraries =="
+  shopt -s nullglob
+  for d in "$RES"/*; do
+    if [ -d "$d" ] && { [ -f "$d/libchuaiperf.so" ] || [ -f "$d/libchuaiperf.dylib" ] || [ -f "$d/chuaiperf.dll" ]; }; then
+      rm -rf "$d"
+      echo "removed: $d"
+    fi
+  done
+  shopt -u nullglob
+  exit 0
+fi
+
+# ------------------------------------------------------------
+# platform
+# ------------------------------------------------------------
+MACHINE="${MACHINE:-$(uname -m)}"
+case "$(uname -s)" in
+  Linux*)  PLATFORM="linux" ;;
+  Darwin*) PLATFORM="darwin" ;;
+  CYGWIN*|MINGW*|MSYS*) PLATFORM="windows" ;;
+  *)       PLATFORM="unknown" ;;
+esac
+
+case "$MACHINE" in
+  x86_64|amd64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *) ARCH="$MACHINE" ;;
+esac
+
+PLATFORM_DIR="${PLATFORM}-${ARCH}"
+TARGET_DIR="$RES/$PLATFORM_DIR"
+echo "platform: $PLATFORM / $MACHINE / $ARCH"
+
+if [ "$PLATFORM" = "windows" ]; then
+  echo "Windows: use build.bat / MSVC; this script only builds Linux/macOS." >&2
+  exit 0
+fi
+
+# ------------------------------------------------------------
+# iperf source
+# ------------------------------------------------------------
+IPERF_SRC="unknown"
+
+if [ -n "$OPTION_IPERF" ]; then
+  if [ -f "$OPTION_IPERF/src/iperf_api.h" ]; then
+    IPERF_SRC="$OPTION_IPERF"
+  else
+    echo "not an iperf source checkout: missing $OPTION_IPERF/src/iperf_api.h" >&2
+    exit 1
+  fi
+fi
+
+if [ "$IPERF_SRC" = "unknown" ]; then
+  WORKDIR="$(mktemp -d)"
+  URL="https://github.com/esnet/iperf/archive/refs/tags/3.16.1.tar.gz"
+  echo "downloading $URL ..."
+  if command -v curl >/dev/null 2>&1; then
+    curl -sSL --max-time 300 -o "$WORKDIR/iperf.tgz" "$URL"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --timeout=300 -O "$WORKDIR/iperf.tgz" "$URL"
+  else
+    echo "curl/wget 均不可用，请用 --iperf 指定源码" >&2
+    exit 1
+  fi
+  tar -xzf "$WORKDIR/iperf.tgz" -C "$WORKDIR"
+  IPERF_SRC="$WORKDIR/iperf-3.16.1"
+  echo "iperf source: $IPERF_SRC"
+fi
+
+if [ ! -f "$IPERF_SRC/src/iperf_api.h" ]; then
+  echo "iperf_api.h not found under $IPERF_SRC/src" >&2
+  exit 1
+fi
+
+# ------------------------------------------------------------
+# compile
+# ------------------------------------------------------------
+if [ "$PLATFORM" = "linux" ]; then
+  CC="${CC:-gcc}"
+  SHARED_FLAG="-shared -fPIC"
+  SHARED_PREFIX="lib"
+  SHARED_EXT="so"
+  EXTRA_LIBS="-lpthread -lm"
+elif [ "$PLATFORM" = "darwin" ]; then
+  CC="${CC:-clang}"
+  SHARED_FLAG="-dynamiclib -fPIC"
+  SHARED_PREFIX="lib"
+  SHARED_EXT="dylib"
+  EXTRA_LIBS="-lpthread -lm"
+else
+  echo "unsupported platform: $PLATFORM" >&2
+  exit 1
+fi
+
+SHARED_OUT="$TARGET_DIR/${SHARED_PREFIX}${NAME}.${SHARED_EXT}"
+mkdir -p "$TARGET_DIR"
+
+IPERF_CS=$(ls "$IPERF_SRC/src"/*.c)
+echo "compiler: $CC"
+echo "iperf sources: $(echo "$IPERF_CS" | wc -l) files"
+
+(
+  cd "$SRC"
+  $CC $SHARED_FLAG -O2 -std=gnu11 \
+    -I"$IPERF_SRC/src" \
+    -o "$SHARED_OUT" \
+    chuaiperf.c \
+    $IPERF_CS \
+    $EXTRA_LIBS
+) 2>"$SRC/compile.log" || {
+  echo "compile failed; see $SRC/compile.log" >&2
+  tail -60 "$SRC/compile.log" >&2
+  exit 1
+}
+
+chmod +x "$SHARED_OUT"
+echo "artifact: $SHARED_OUT"
+ls -la "$SHARED_OUT"
+
+if [ "$PLATFORM" = "linux" ]; then
+  command -v ldd >/dev/null 2>&1 && ldd "$SHARED_OUT" || true
+elif [ "$PLATFORM" = "darwin" ]; then
+  command -v otool >/dev/null 2>&1 && otool -L "$SHARED_OUT" || true
+fi
+
+echo "done"

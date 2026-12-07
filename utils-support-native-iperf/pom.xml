@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.chua</groupId>
+        <artifactId>utils-support-native-parent</artifactId>
+        <version>4.0.0.43</version>
+    </parent>
+    <artifactId>utils-support-native-iperf</artifactId>
+    <packaging>jar</packaging>
+    <name>Utils Support Native iPerf</name>
+    <description>
+        网络测速原生封装（libiperf 3.x）。Java 侧通过 JNA 调用 C 桥 chuaiperf，
+        桥内部以 iperf_api.h 的程序化接口（iperf_new_test / iperf_run_client）发起一次
+        客户端测速并回传统计量。chuaiperf 随本模块 jar 分发，
+        由 build.sh / build.bat 编译到 native/&lt;os&gt;-&lt;arch&gt;/，未构建时能力按缺失降级。
+    </description>
+
+    <properties>
+        <jna.version>5.19.1</jna.version>
+        <lombok.version>1.18.48</lombok.version>
+    </properties>
+
+    <dependencies>
+        <!-- NativeLoader 等公共工具；同时提供 SpeedTestProvider 契约 -->
+        <dependency>
+            <groupId>com.chua</groupId>
+            <artifactId>utils-support-common-starter</artifactId>
+            <version>${utils.version}</version>
+        </dependency>
+        <!-- JNA 基础桥接：Library/Native/Platform 均来自 jna，不依赖 jna-platform -->
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna</artifactId>
+            <version>${jna.version}</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.16.0</version>
+                <configuration>
+                    <!-- 绑定类用到 JNA，最低要求 11；不能沿用父 POM 默认的 target 1.8 -->
+                    <release>25</release>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <profile>
+            <id>osgi</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <version>3.8.1</version>
+                        <executions>
+                            <execution>
+                                <id>embed-osgi-jna</id>
+                                <phase>prepare-package</phase>
+                                <goals><goal>copy</goal></goals>
+                                <configuration>
+                                    <artifactItems>
+                                        <artifactItem>
+                                            <groupId>net.java.dev.jna</groupId>
+                                            <artifactId>jna</artifactId>
+                                            <version>${jna.version}</version>
+                                            <outputDirectory>${project.build.directory}/osgi/lib</outputDirectory>
+                                        </artifactItem>
+                                    </artifactItems>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-jar-plugin</artifactId>
+                        <version>3.4.2</version>
+                        <executions>
+                            <execution>
+                                <id>osgi-bundle</id>
+                                <phase>package</phase>
+                                <goals><goal>jar</goal></goals>
+                                <configuration>
+                                    <classifier>osgi</classifier>
+                                    <classesDirectory>${project.build.directory}/osgi</classesDirectory>
+                                    <archive>
+                                        <manifestEntries>
+                                            <Bundle-ManifestVersion>2</Bundle-ManifestVersion>
+                                            <Bundle-SymbolicName>native-iperf-spi</Bundle-SymbolicName>
+                                            <Bundle-Version>${project.version}</Bundle-Version>
+                                            <Bundle-Name>Native iPerf SPI</Bundle-Name>
+                                            <Bundle-ClassPath>.,lib/jna-${jna.version}.jar</Bundle-ClassPath>
+                                            <DynamicImport-Package>*</DynamicImport-Package>
+                                        </manifestEntries>
+                                    </archive>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-resources-plugin</artifactId>
+                        <version>3.3.1</version>
+                        <executions>
+                            <execution>
+                                <id>stage-osgi-classes</id>
+                                <phase>prepare-package</phase>
+                                <goals><goal>copy-resources</goal></goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.directory}/osgi</outputDirectory>
+                                    <resources>
+                                        <resource>
+                                            <directory>${project.build.outputDirectory}</directory>
+                                            <filtering>false</filtering>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>
