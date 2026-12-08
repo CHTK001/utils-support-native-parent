@@ -212,7 +212,7 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
     # 客户端角色，守护进程化路径不会执行。
     printf '\n#define HAVE_DAEMON 1\n' \
       >> "$IPERF_SRC/src/iperf_config.h" || { echo "append HAVE_DAEMON failed" >&2; exit 1; }
-    printf '\n#ifdef _WIN32\nstatic inline int chua_daemon(int a, int b) { (void) a; (void) b; return 0; }\n#define daemon(a, b) chua_daemon(a, b)\n#endif\n' \
+    printf '\n#ifdef _WIN32\n#ifndef CHUA_CONFIG_EXTRAS\n#define CHUA_CONFIG_EXTRAS\nstatic inline int chua_daemon(int a, int b) { (void) a; (void) b; return 0; }\n#define daemon(a, b) chua_daemon(a, b)\n#endif\n#endif\n' \
       >> "$IPERF_SRC/src/iperf_config.h" || { echo "append daemon stub failed" >&2; exit 1; }
     echo "iperf_config.h + version.h generated (template)"
   else
