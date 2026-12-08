@@ -199,6 +199,10 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
     # 无条件使用。mingw 不会与之冲突，CI 会验证。
     printf '\ntypedef unsigned int uint;\n' \
       >> "$IPERF_SRC/src/iperf_config.h" || { echo "append uint typedef failed" >&2; exit 1; }
+    # SIGPIPE 在 Windows 不存在；main.c:153 无条件 signal(SIGPIPE, SIG_IGN)。
+    # Windows socket 写错误走 WSAECONNRESET 而非信号，该调用惰性无害。
+    printf '\n#define SIGPIPE 13\n' \
+      >> "$IPERF_SRC/src/iperf_config.h" || { echo "append SIGPIPE failed" >&2; exit 1; }
     echo "iperf_config.h + version.h generated (template)"
   else
     echo "generating iperf_config.h via ./configure ..."
