@@ -107,11 +107,6 @@ PLATFORM_DIR="${PLATFORM}-${ARCH}"
 TARGET_DIR="$RES/iperf/$PLATFORM_DIR"
 echo "platform: $PLATFORM / $MACHINE / $ARCH"
 
-if [ "$PLATFORM" = "windows" ]; then
-  echo "Windows: use build.bat / MSVC; this script only builds Linux/macOS." >&2
-  exit 0
-fi
-
 # ------------------------------------------------------------
 # iperf source
 # ------------------------------------------------------------
@@ -160,6 +155,29 @@ if [ ! -f "$IPERF_SRC/src/iperf_api.h" ]; then
 fi
 
 # ------------------------------------------------------------
+# iperf_config.h：git archive / release tarball 都不含 configure
+# 生成物，iperf.h 无条件 #include "iperf_config.h"。用源码自带的
+# ./configure 生成：windows 交叉编译时带 --host 走 mingw 探测。
+# ------------------------------------------------------------
+if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
+  echo "generating iperf_config.h via ./configure ..."
+  if [ "$PLATFORM" = "windows" ]; then
+    ( cd "$IPERF_SRC" && CC="${CC:-x86_64-w64-mingw32-gcc}" \
+        ./configure --host=x86_64-w64-mingw32 \
+        --without-openssl --without-sctp >"$IPERF_SRC/configure.log" 2>&1 ) \
+      || { echo "configure failed; tail of configure.log:" >&2; \
+           tail -40 "$IPERF_SRC/configure.log" >&2; exit 1; }
+  else
+    ( cd "$IPERF_SRC" && ./configure >"$IPERF_SRC/configure.log" 2>&1 ) \
+      || { echo "configure failed; tail of configure.log:" >&2; \
+           tail -40 "$IPERF_SRC/configure.log" >&2; exit 1; }
+  fi
+  [ -f "$IPERF_SRC/src/iperf_config.h" ] \
+    || { echo "configure did not produce src/iperf_config.h" >&2; exit 1; }
+  echo "iperf_config.h generated"
+fi
+
+# ------------------------------------------------------------
 # compile
 # ------------------------------------------------------------
 ARCH_FLAG=""
@@ -175,8 +193,18 @@ elif [ "$PLATFORM" = "darwin" ]; then
   SHARED_PREFIX="lib"
   SHARED_EXT="dylib"
   EXTRA_LIBS="-lpthread -lm"
-  # 交叉编译（如 arm64 主机编 x86_64）：clang -arch 显式指定目标架构
+  # 交叉编译（如 arm64 主机编 x86_64）：clang -arch 显式指定目标架构。
+  # 注意苹果工具链叫 arm64 不叫 aarch64，目录名保持 aarch64（JNA 约定）。
   ARCH_FLAG="-arch $ARCH"
+  [ "$ARCH" = "aarch64" ] && ARCH_FLAG="-arch arm64"
+elif [ "$PLATFORM" = "windows" ]; then
+  # Windows 腿在 Linux runner 上用 mingw 交叉编译（MSVC 无法编译 iperf
+  # 的 POSIX 源码；mingw 自带 pthread 与 winsock 头）
+  CC="${CC:-x86_64-w64-mingw32-gcc}"
+  SHARED_FLAG="-shared -O2 -std=gnu11 -D_WIN32_WINNT=0x0601"
+  SHARED_PREFIX=""
+  SHARED_EXT="dll"
+  EXTRA_LIBS="-lws2_32 -lwsock32 -lmingwthrd -lm"
 else
   echo "unsupported platform: $PLATFORM" >&2
   exit 1

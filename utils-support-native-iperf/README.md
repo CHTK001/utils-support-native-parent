@@ -30,11 +30,16 @@ SPI 名：`native`（`@Spi("native")`），索引
 （`iperf_new_test` / `iperf_defaults` / `iperf_run_client`），要求 **iperf ≥ 3.9**（`iperf_set_test_server_host` 自 3.9 加入，推荐 3.16 头文件）。
 
 ```bash
-./build.sh                 # 自动下载 iperf 3.16.1 源码后构建（Linux/macOS）
+./build.sh                 # 自动下载 iperf 3.16 源码后构建当前平台
+./build.sh linux x86_64    # 指定平台（CI 矩阵用法）
+./build.sh darwin aarch64  # macOS 交叉编译（clang -arch arm64）
 ./build.sh --iperf /path   # 使用已有 checkout（离线）
-./build.bat                # Windows（MSVC），同上
 ./build.sh --clean         # 清理已生成的 native 产物
 ```
+
+Windows 产物由 mingw 交叉编译（`x86_64-w64-mingw32-gcc`，CI 在 Linux
+runner 上执行）：iperf 的 POSIX 源码无法过 MSVC，mingw 自带 pthread 与
+winsock 头；本地 Windows 开发可用 MSYS2 后再跑同一脚本。
 
 产物（静态链接 iperf 源码后只导出两个 C 符号）：
 

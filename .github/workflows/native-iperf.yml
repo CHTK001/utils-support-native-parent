@@ -33,13 +33,16 @@ jobs:
       matrix:
         include:
           - platform: win32-x86_64
-            runs-on: windows-2022
+            # Windows 腿在 Linux runner 上用 x86_64-w64-mingw32 交叉编译：
+            # iperf 的 POSIX 源码无法过 MSVC（net.c 等重度依赖 BSD socket），
+            # mingw 自带 pthread 与 winsock 头，与 IperfBridge 的 JNA 加载契约兼容
+            runs-on: ubuntu-22.04
             build_os: windows
             build_arch: x86_64
             lib: chuaiperf.dll
             # `file` 对 PE 的描述串
             file_expect: 'PE32\+.*x86-64'
-            smoke: true
+            smoke: false
           - platform: linux-x86_64
             runs-on: ubuntu-22.04
             build_os: linux
@@ -76,7 +79,11 @@ jobs:
       - name: Toolchain versions
         run: |
           if [ "${{ matrix.build_os }}" = "windows" ]; then
-            cl 2>&1 | head -2 || true
+            if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+              echo "installing gcc-mingw-w64-x86-64 ..."
+              sudo apt-get install -y gcc-mingw-w64-x86-64 >/dev/null
+            fi
+            x86_64-w64-mingw32-gcc --version | head -1
           elif [ "${{ matrix.build_os }}" = "darwin" ]; then
             clang --version | head -1
             uname -m
@@ -85,23 +92,7 @@ jobs:
           fi
           python3 --version
 
-      - name: Build (MSVC via build.bat)
-        if: matrix.build_os == 'windows'
-        shell: cmd
-        continue-on-error: true
-        run: |
-          call utils-support-native-iperf\build.bat > utils-support-native-iperf\build-win.log 2>&1
-          echo BUILD_RC=%ERRORLEVEL% >> utils-support-native-iperf\build-win.log
-
-      - name: Artifact marker (windows)
-        if: matrix.build_os == 'windows'
-        run: |
-          if [ ! -f "utils-support-native-iperf/src/main/resources/native/iperf/win32-x86_64/chuaiperf.dll" ]; then
-            echo "ARTIFACT_MISSING=1" >> "$GITHUB_ENV"
-          fi
-
       - name: Build (gcc / clang via build.sh)
-        if: matrix.build_os != 'windows'
         continue-on-error: true
         run: |
           chmod +x utils-support-native-iperf/build.sh
@@ -111,8 +102,7 @@ jobs:
             2>&1 | tee utils-support-native-iperf/build-stdout.log | tee -a "$GITHUB_STEP_SUMMARY"
           echo "BUILD_RC=${PIPESTATUS[0]}" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Artifact marker (unix)
-        if: matrix.build_os != 'windows'
+      - name: Artifact marker
         run: |
           if [ ! -f "utils-support-native-iperf/src/main/resources/native/iperf/${{ matrix.platform }}/${{ matrix.lib }}" ]; then
             echo "ARTIFACT_MISSING=1" >> "$GITHUB_ENV"
@@ -122,9 +112,8 @@ jobs:
         if: ${{ always() && env.ARTIFACT_MISSING == '1' }}
         run: |
           RES=utils-support-native-iperf/src/main/resources/native/iperf
-          MLOG=utils-support-native-iperf/build-win.log
-          [ "${{ matrix.build_os }}" = "windows" ] || MLOG=utils-support-native-iperf/build-stdout.log
-          echo "::error title=iperf build produced no artifact::read $MLOG + compile.log below"
+          MLOG=utils-support-native-iperf/build-stdout.log
+          echo "::error title=iperf build produced no artifact::read $MLOG + configure/compile.log below"
           {
             echo '### build log（尾 40 行）'
             echo '```'
@@ -134,17 +123,20 @@ jobs:
           while IFS= read -r line; do
             [ -n "$line" ] && echo "::error::build: $line"
           done < <(tail -40 "$MLOG" 2>/dev/null)
-          if [ -f utils-support-native-iperf/src/main/c/iperf/compile.log ]; then
-            {
-              echo '### compile.log（尾 40 行）'
-              echo '```'
-              tail -40 "utils-support-native-iperf/src/main/c/iperf/compile.log"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            while IFS= read -r line; do
-              [ -n "$line" ] && echo "::error::compile: $line"
-            done < <(tail -40 "utils-support-native-iperf/src/main/c/iperf/compile.log")
-          fi
+          for LOGF in utils-support-native-iperf/src/main/c/iperf/compile.log \
+                      $(ls /tmp/*/iperf-*/configure.log /var/folders/*/*/T/*/iperf-*/configure.log 2>/dev/null); do
+            if [ -f "$LOGF" ]; then
+              {
+                echo "### $LOGF（尾 25 行）"
+                echo '```'
+                tail -25 "$LOGF"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              while IFS= read -r line; do
+                [ -n "$line" ] && echo "::error::$(basename "$LOGF" | tr / _): $line"
+              done < <(tail -25 "$LOGF")
+            fi
+          done
           echo "::error::native/iperf 目录内容：$(find "$RES" -type f 2>/dev/null | tr '\n' ' ' || echo '(目录不存在)')"
 
       - name: Verify artifact exists
