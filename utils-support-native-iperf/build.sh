@@ -243,7 +243,7 @@ elif [ "$PLATFORM" = "windows" ]; then
   # Windows 腿在 Linux runner 上用 mingw 交叉编译（MSVC 无法编译 iperf
   # 的 POSIX 源码；mingw 自带 pthread 与 winsock 头）
   CC="${CC:-x86_64-w64-mingw32-gcc}"
-  SHARED_FLAG="-shared -O2 -std=gnu11 -D_WIN32_WINNT=0x0601"
+  SHARED_FLAG="-shared -O2 -std=gnu11 -D_WIN32_WINNT=0x0601 -Wno-incompatible-pointer-types"
   SHARED_PREFIX=""
   SHARED_EXT="dll"
   EXTRA_LIBS="-lws2_32 -lwsock32 -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic -lm"
@@ -274,7 +274,8 @@ echo "iperf sources: $(echo "$IPERF_CS" | wc -l) files"
     $EXTRA_LIBS
 ) 2>"$SRC/compile.log" || {
   echo "compile failed; see $SRC/compile.log" >&2
-  tail -60 "$SRC/compile.log" >&2
+  grep -iE 'error:|undefined reference|cannot find|No such file' "$SRC/compile.log" | head -40 >&2 || true
+  tail -30 "$SRC/compile.log" >&2
   exit 1
 }
 
