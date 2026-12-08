@@ -191,6 +191,10 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
     # version.h 同为 configure 生成物（iperf_locale.c 引用 IPERF_VERSION）
     sed -e 's/@PACKAGE_VERSION@/3.16/' "$IPERF_SRC/src/version.h.in" \
       > "$IPERF_SRC/src/version.h" || { echo "sed version.h failed" >&2; exit 1; }
+    # PACKAGE_STRING 由 autoconf 写入 config.h，跳过 configure 后需手动补
+    # （iperf_locale.c:250 无条件使用）
+    printf '\n#define PACKAGE_STRING "iperf 3.16"\n' \
+      >> "$IPERF_SRC/src/iperf_config.h" || { echo "append PACKAGE_STRING failed" >&2; exit 1; }
     echo "iperf_config.h + version.h generated (template)"
   else
     echo "generating iperf_config.h via ./configure ..."
