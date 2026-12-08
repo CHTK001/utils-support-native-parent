@@ -1,7 +1,7 @@
 @echo off
 REM
 REM 构建 iPerf C 桥（chuaiperf + libiperf 3.x，MSVC），输出到
-REM src\main\resources\native\windows-x86_64\chuaiperf.dll
+REM src\main\resources\native\iperf\win32-x86_64\chuaiperf.dll
 REM
 REM   build.bat                      # 自动获取 iperf 3.16 源码后构建
 REM   build.bat --iperf C:\src       # 使用已有 iperf 源码 checkout
@@ -68,25 +68,28 @@ REM ============================================================
 if "!IPERF_SRC!"=="unknown" if !OFFLINE! equ 0 (
   set "WORKDIR=%TEMP%\chua-iperf-src"
   if not exist "!WORKDIR!" mkdir "!WORKDIR!"
-  echo 正在下载 iperf 3.16.1 源码 ...
-  set URL=https://github.com/esnet/iperf/archive/refs/tags/3.16.1.tar.gz
-  curl -sSL --max-time 300 -o "!WORKDIR!\iperf.tgz" %URL% 2>nul
+  echo 正在下载 iperf 3.16 源码 ...
+  set "URL=https://github.com/esnet/iperf/archive/refs/tags/3.16.tar.gz"
+  REM 注意：URL 必须用 !URL!（延迟展开），%URL% 在 if 块解析期展开为空
+  REM -f：HTTP 404/5xx 时 curl 直接失败退出（0x 退出码 22），
+  REM 不把错误页当产物落盘（2026-12-08 事故：tag 不存在时 404 HTML 骗过了存在性检查）
+  curl -fsSL --max-time 300 -o "!WORKDIR!\iperf.tgz" "!URL!" 2>nul
   if not exist "!WORKDIR!\iperf.tgz" (
     echo 下载失败，请用 --iperf C:\path\iperf 指定源码
-    goto :done
+    exit /b 1
   )
   tar -xzf "!WORKDIR!\iperf.tgz" -C "!WORKDIR!"
-  set IPERF_SRC=!WORKDIR!\iperf-3.16.1
+  set "IPERF_SRC=!WORKDIR!\iperf-3.16"
 )
 
 if "!IPERF_SRC!"=="unknown" (
   echo 未提供 --iperf 且未授权下载（--offline）。
-  goto :done
+  exit /b 1
 )
 
 if not exist "!IPERF_SRC!\src\iperf_api.h" (
   echo 不是 iperf 源码: 找不到 !IPERF_SRC!\src\iperf_api.h
-  goto :done
+  exit /b 1
 )
 
 REM ============================================================
@@ -116,7 +119,7 @@ echo cl: !CL!
 if not exist !CL! (
   echo 无法定位 cl.exe，请在 Developer PowerShell 中手动执行:
   echo   cl /LD /I!IPERF_SRC!\src /Fe!SHARED_OUT! %SRC%\chuaiperf.c !IPERF_SRC!\src\*.c ws2_32.lib
-  goto :done
+  exit /b 1
 )
 
 set VCVARS=!VCINSTALLDIR!\VC\Auxiliary\Build\vcvarsall.bat
@@ -126,7 +129,7 @@ if exist !VCVARS! (
 
 if not exist "!IPERF_SRC!\src\*.c" (
   echo iperf 源码缺少 .c 文件
-  goto :done
+  exit /b 1
 )
 
 set IPERF_CS=
@@ -136,7 +139,7 @@ echo 开始编译 chuaiperf （MSVC cl.exe），输出: !SHARED_OUT!
 cl.exe /LD /DNDEBUG /W4 /MT /I "!IPERF_SRC!\src" /Fe"!SHARED_OUT!" "%SRC%\chuaiperf.c" !IPERF_CS! ws2_32.lib user32.lib advapi32.lib 2>"%SRC%\compile.log" || (
   echo 编译失败，查看 %SRC%\compile.log
   type "%SRC%\compile.log"
-  goto :done
+  exit /b 1
 )
 
 if exist "!SHARED_OUT!" (
@@ -146,6 +149,7 @@ if exist "!SHARED_OUT!" (
 )
 
 echo 未生成产物 chuaiperf.dll（查看 %SRC%\compile.log 中的 cl 输出）
+exit /b 1
 
 :done
-echo 完成。已生成: %RES%\windows-x86_64\chuaiperf.dll
+echo 完成。已生成: %RES%\iperf\win32-x86_64\chuaiperf.dll

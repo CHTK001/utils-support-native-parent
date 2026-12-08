@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: windows-x86_64
+          - platform: win32-x86_64
             runs-on: windows-2022
             build_os: windows
             build_arch: x86_64
@@ -95,8 +95,9 @@ jobs:
         if: matrix.build_os != 'windows'
         run: |
           chmod +x utils-support-native-iperf/build.sh
+          set -x
           ./utils-support-native-iperf/build.sh \
-            "${{ matrix.build_os }}" "${{ matrix.build_arch }}"
+            "${{ matrix.build_os }}" "${{ matrix.build_arch }}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Verify artifact exists
         run: |

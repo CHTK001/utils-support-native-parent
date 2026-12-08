@@ -128,18 +128,29 @@ fi
 
 if [ "$IPERF_SRC" = "unknown" ]; then
   WORKDIR="$(mktemp -d)"
-  URL="https://github.com/esnet/iperf/archive/refs/tags/3.16.1.tar.gz"
+  URL="https://github.com/esnet/iperf/archive/refs/tags/3.16.tar.gz"
   echo "downloading $URL ..."
   if command -v curl >/dev/null 2>&1; then
-    curl -sSL --max-time 300 -o "$WORKDIR/iperf.tgz" "$URL"
+    curl -fsSL --max-time 300 --retry 3 --retry-delay 2 \
+      -o "$WORKDIR/iperf.tgz" "$URL" || {
+      echo "curl download failed (rc=$?); see https://github.com/esnet/iperf/releases" >&2
+      ls -la "$WORKDIR" >&2
+      exit 1
+    }
   elif command -v wget >/dev/null 2>&1; then
-    wget -q --timeout=300 -O "$WORKDIR/iperf.tgz" "$URL"
+    wget -q --timeout=300 --tries=3 -O "$WORKDIR/iperf.tgz" "$URL" || {
+      echo "wget download failed (rc=$?)" >&2
+      exit 1
+    }
   else
     echo "curl/wget 均不可用，请用 --iperf 指定源码" >&2
     exit 1
   fi
-  tar -xzf "$WORKDIR/iperf.tgz" -C "$WORKDIR"
-  IPERF_SRC="$WORKDIR/iperf-3.16.1"
+  tar -xzf "$WORKDIR/iperf.tgz" -C "$WORKDIR" || {
+    echo "tar extract failed (rc=$?)" >&2
+    exit 1
+  }
+  IPERF_SRC="$WORKDIR/iperf-3.16"
   echo "iperf source: $IPERF_SRC"
 fi
 
