@@ -171,12 +171,18 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
         ./configure --host=x86_64-w64-mingw32 \
         --without-openssl --without-sctp >"$IPERF_SRC/configure.log" 2>&1 ) \
       || { echo "configure failed; tail of configure.log:" >&2; \
-           tail -40 "$IPERF_SRC/configure.log" >&2; exit 1; }
+           tail -40 "$IPERF_SRC/configure.log" >&2 || true; \
+           cp -f "$IPERF_SRC/configure.log" "$SRC/iperf-configure.log" 2>/dev/null || true; \
+           cp -f "$IPERF_SRC/config.log" "$SRC/iperf-config.log" 2>/dev/null || true; \
+           exit 1; }
   else
     ( cd "$IPERF_SRC" && ./configure \
         --without-openssl --without-sctp >"$IPERF_SRC/configure.log" 2>&1 ) \
       || { echo "configure failed; tail of configure.log:" >&2; \
-           tail -40 "$IPERF_SRC/configure.log" >&2; exit 1; }
+           tail -40 "$IPERF_SRC/configure.log" >&2 || true; \
+           cp -f "$IPERF_SRC/configure.log" "$SRC/iperf-configure.log" 2>/dev/null || true; \
+           cp -f "$IPERF_SRC/config.log" "$SRC/iperf-config.log" 2>/dev/null || true; \
+           exit 1; }
   fi
   [ -f "$IPERF_SRC/src/iperf_config.h" ] \
     || { echo "configure did not produce src/iperf_config.h" >&2; exit 1; }

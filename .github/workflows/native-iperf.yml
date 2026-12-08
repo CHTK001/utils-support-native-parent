@@ -123,7 +123,9 @@ jobs:
           while IFS= read -r line; do
             [ -n "$line" ] && echo "::error::build: $line"
           done < <(tail -40 "$MLOG" 2>/dev/null)
-          for LOGF in utils-support-native-iperf/src/main/c/iperf/compile.log \
+          for LOGF in utils-support-native-iperf/src/main/c/iperf/iperf-configure.log \
+                      utils-support-native-iperf/src/main/c/iperf/iperf-config.log \
+                      utils-support-native-iperf/src/main/c/iperf/compile.log \
                       $(ls /tmp/*/iperf-*/configure.log /var/folders/*/*/T/*/iperf-*/configure.log 2>/dev/null); do
             if [ -f "$LOGF" ]; then
               {
@@ -228,6 +230,7 @@ jobs:
           except AttributeError:
               print("ASSERT FAIL dlsym missing: chua_iperf_version")
               sys.exit(1)
+          version.restype = ctypes.c_char_p
           text = version()
           if not text or not text.startswith(b"chuaiperf"):
               print(f"ASSERT FAIL chua_iperf_version() = {text!r}")
