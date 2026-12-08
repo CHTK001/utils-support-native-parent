@@ -137,6 +137,21 @@ jobs:
               done < <(tail -25 "$LOGF")
             fi
           done
+          # configure 的真实失败现场在 config.log（测试编译的 stderr）
+          for CFG in /tmp/*/iperf-*/config.log /var/folders/*/*/T/*/iperf-*/config.log; do
+            if [ -f "$CFG" ]; then
+              {
+                echo "### $CFG（尾 60 行）"
+                echo '```'
+                tail -60 "$CFG"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              while IFS= read -r line; do
+                [ -n "$line" ] && echo "::error::config-log: $line"
+              done < <(grep -v '^configure:' "$CFG" | tail -60)
+              break
+            fi
+          done
           echo "::error::native/iperf 目录内容：$(find "$RES" -type f 2>/dev/null | tr '\n' ' ' || echo '(目录不存在)')"
 
       - name: Verify artifact exists
