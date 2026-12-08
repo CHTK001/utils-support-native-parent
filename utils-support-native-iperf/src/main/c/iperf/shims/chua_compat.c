@@ -15,6 +15,16 @@
 #include <errno.h>
 #include <windows.h>
 
+/* WSAStartup：iperf 3.16 上游在 Windows 从不调用它，而 getaddrinfo 在
+ * 未初始化 Winsock 的进程里直接回 WSASYSNOTREADY(10093)——独立编译的
+ * iperf3.exe server 因此永远 bind 失败（DLL 形态没事，因为 JVM 宿主
+ * 启动时已初始化 Winsock）。进程级构造器在 exe 启动与 DLL 载入时各
+ * 跑一次；WSAStartup 本身按引用计数幂等，重复调用无害。 */
+__attribute__((constructor)) static void chua_winsock_init(void) {
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+}
+
 ssize_t chua_getline(char **lineptr, size_t *n, FILE *stream) {
     size_t pos = 0;
     int c;

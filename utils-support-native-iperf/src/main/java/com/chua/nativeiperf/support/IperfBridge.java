@@ -89,11 +89,14 @@ public final class IperfBridge {
     /**
      * 解析当前平台的 native 资源目录。
      *
-     * @return 目录名，如 win32-x86-64 / linux-x86_64 / darwin-aarch64
+     * <p>注意 Windows 目录名沿用资源树命名 {@code win32-x86_64}（下划线），
+     * 不是 JNA 的 {@code win32-x86-64}（连字符），两者不一致时资源清单找不到。</p>
+     *
+     * @return 目录名，如 win32-x86_64 / linux-x86_64 / darwin-aarch64
      */
     private static String resolvePlatformDir() {
         if (Platform.isWindows()) {
-            return "win32-x86-64";
+            return "win32-x86_64";
         }
         return (Platform.isMac() ? "darwin-" : "linux-") + Platform.ARCH;
     }

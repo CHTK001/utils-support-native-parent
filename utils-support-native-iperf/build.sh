@@ -252,6 +252,33 @@ if [ "$PLATFORM" = "windows" ]; then
   done
 fi
 
+# Windows compat patches (vs upstream 3.16): upstream never supported
+# Windows; fixes are maintained in patches/windows/ and must be synced
+# when the iperf version is upgraded.
+#   iperf_util.c        readentropy: no /dev/urandom, srand+rand fallback
+#   net.c               Nread/Nwrite: recv/send on sockets (POSIX read/write
+#                       report EBADF on Windows sockets); close() mapped to
+#                       closesocket (mingw never maps it; CRT close() on a
+#                       socket descriptor can close an unrelated host fd)
+#   iperf_udp.c         two write(s,..) call sites switched to send
+#   iperf_client_api.c control-plane read switched to recv; close() mapped
+#   iperf_api.c        iperf_new_stream: malloc buffer on Windows, no
+#                       mkstemp+mmap (Linux-only sendfile path)
+#   iperf_tcp.c        close() mapped to closesocket (Windows only ever
+#                       closes SOCKETs here)
+#   iperf_server_api.c close() mapped to closesocket (Windows only ever
+#                       closes SOCKETs here)
+# iperf_api.c / iperf_util.c keep the CRT close(): they close real file
+# descriptors (stream buffers, log files), never sockets.
+# Must run AFTER the EINPROGRESS sed above (patch files already carry
+# that fix, so the overlay wins).
+if [ "$PLATFORM" = "windows" ]; then
+  for P in iperf_util.c net.c iperf_udp.c iperf_client_api.c iperf_api.c iperf_tcp.c iperf_server_api.c; do
+    cp -f "$SRC/patches/windows/$P" "$IPERF_SRC/src/$P"
+  done
+  echo "windows compat patches applied"
+fi
+
 # ------------------------------------------------------------
 # compile
 # ------------------------------------------------------------
@@ -277,7 +304,9 @@ elif [ "$PLATFORM" = "windows" ]; then
   # Windows 腿在 Linux runner 上用 mingw 交叉编译（MSVC 无法编译 iperf
   # 的 POSIX 源码；mingw 自带 pthread 与 winsock 头）
   CC="${CC:-x86_64-w64-mingw32-gcc}"
-  SHARED_FLAG="-shared -O2 -std=gnu11 -D_WIN32_WINNT=0x0601 -Wno-incompatible-pointer-types"
+  # FD_SETSIZE：JVM 进程的 socket 描述符动辄上千，默认 64 槽的
+  # fd_set 会被 FD_SET 越界写坏；Windows 腿统一放大到 4096。
+  SHARED_FLAG="-shared -O2 -std=gnu11 -D_WIN32_WINNT=0x0601 -DFD_SETSIZE=4096 -Wno-incompatible-pointer-types"
   SHARED_PREFIX=""
   SHARED_EXT="dll"
   EXTRA_LIBS="-lws2_32 -lwsock32 -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic -lm"
