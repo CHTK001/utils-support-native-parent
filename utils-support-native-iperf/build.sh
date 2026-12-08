@@ -123,7 +123,9 @@ fi
 
 if [ "$IPERF_SRC" = "unknown" ]; then
   WORKDIR="$(mktemp -d)"
-  URL="https://github.com/esnet/iperf/archive/refs/tags/3.16.tar.gz"
+  # 必须用 release 资产：git archive 的源码包只有 iperf_config.h.in
+  # 模板，连 configure 脚本都没有，跑不了生成 iperf_config.h
+  URL="https://github.com/esnet/iperf/releases/download/3.16/iperf-3.16.tar.gz"
   echo "downloading $URL ..."
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --max-time 300 --retry 3 --retry-delay 2 \
@@ -161,6 +163,9 @@ fi
 # ------------------------------------------------------------
 if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
   echo "generating iperf_config.h via ./configure ..."
+  # --without-openssl / --without-sctp 两边都要：macOS runner 的 OpenSSL
+  # 头不在默认 include 路径，configure 一旦探测到库就定义 HAVE_SSL，
+  # iperf.h 会无条件 #include <openssl/bio.h> 直接编译失败
   if [ "$PLATFORM" = "windows" ]; then
     ( cd "$IPERF_SRC" && CC="${CC:-x86_64-w64-mingw32-gcc}" \
         ./configure --host=x86_64-w64-mingw32 \
@@ -168,7 +173,8 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
       || { echo "configure failed; tail of configure.log:" >&2; \
            tail -40 "$IPERF_SRC/configure.log" >&2; exit 1; }
   else
-    ( cd "$IPERF_SRC" && ./configure >"$IPERF_SRC/configure.log" 2>&1 ) \
+    ( cd "$IPERF_SRC" && ./configure \
+        --without-openssl --without-sctp >"$IPERF_SRC/configure.log" 2>&1 ) \
       || { echo "configure failed; tail of configure.log:" >&2; \
            tail -40 "$IPERF_SRC/configure.log" >&2; exit 1; }
   fi
@@ -204,7 +210,7 @@ elif [ "$PLATFORM" = "windows" ]; then
   SHARED_FLAG="-shared -O2 -std=gnu11 -D_WIN32_WINNT=0x0601"
   SHARED_PREFIX=""
   SHARED_EXT="dll"
-  EXTRA_LIBS="-lws2_32 -lwsock32 -lmingwthrd -lm"
+  EXTRA_LIBS="-lws2_32 -lwsock32 -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic -lm"
 else
   echo "unsupported platform: $PLATFORM" >&2
   exit 1
@@ -213,7 +219,9 @@ fi
 SHARED_OUT="$TARGET_DIR/${SHARED_PREFIX}${NAME}.${SHARED_EXT}"
 mkdir -p "$TARGET_DIR"
 
-IPERF_CS=$(ls "$IPERF_SRC/src"/*.c)
+# iperf 自带 t_*.c 是单元测试（每个都有自己的 main），与 libiperf
+# 一起链接会 multiple definition of main，必须排除
+IPERF_CS=$(ls "$IPERF_SRC/src"/*.c | grep -v '/t_[a-z]*\.c$' || true)
 echo "compiler: $CC"
 echo "iperf sources: $(echo "$IPERF_CS" | wc -l) files"
 
