@@ -20,17 +20,25 @@
 
 #define CHUA_OUT_MAX 512
 
+/* PE（Windows）默认不导出符号，JNA 只能加载导出表里的名字；
+ * ELF/Mach-O 默认导出全部全局符号，无需处理。 */
+#ifdef _WIN32
+#define CHUA_EXPORT __declspec(dllexport)
+#else
+#define CHUA_EXPORT
+#endif
+
 /**
  * 桥接版本
  */
-const char *chua_iperf_version(void) {
+CHUA_EXPORT const char *chua_iperf_version(void) {
     return "chuaiperf 1.0.0 (iperf-api)";
 }
 
 /**
  * 发起一次客户端测速并阻塞到结束。
  */
-int chua_iperf_run(const char *host, int port, int direction, int seconds,
+CHUA_EXPORT int chua_iperf_run(const char *host, int port, int direction, int seconds,
                    char *out, int outLen) {
     if (host == NULL || out == NULL || outLen <= 0 || seconds < 1) {
         if (out != NULL && outLen > 5) {
