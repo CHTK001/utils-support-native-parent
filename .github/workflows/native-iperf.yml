@@ -90,9 +90,10 @@ jobs:
         shell: cmd
         continue-on-error: true
         run: |
-          call utils-support-native-iperf\build.bat
+          call utils-support-native-iperf\build.bat > utils-support-native-iperf\build-win.log 2>&1
+          echo BUILD_RC=%ERRORLEVEL% >> utils-support-native-iperf\build-win.log
 
-      - name: Windows artifact marker
+      - name: Artifact marker (windows)
         if: matrix.build_os == 'windows'
         run: |
           if [ ! -f "utils-support-native-iperf/src/main/resources/native/iperf/win32-x86_64/chuaiperf.dll" ]; then
@@ -106,7 +107,13 @@ jobs:
           chmod +x utils-support-native-iperf/build.sh
           set -x
           ./utils-support-native-iperf/build.sh \
-            "${{ matrix.build_os }}" "${{ matrix.build_arch }}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+            "${{ matrix.build_os }}" "${{ matrix.build_arch }}" \
+            2>&1 | tee utils-support-native-iperf/build-stdout.log | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "BUILD_RC=${PIPESTATUS[0]}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Artifact marker (unix)
+        if: matrix.build_os != 'windows'
+        run: |
           if [ ! -f "utils-support-native-iperf/src/main/resources/native/iperf/${{ matrix.platform }}/${{ matrix.lib }}" ]; then
             echo "ARTIFACT_MISSING=1" >> "$GITHUB_ENV"
           fi
@@ -115,16 +122,18 @@ jobs:
         if: ${{ always() && env.ARTIFACT_MISSING == '1' }}
         run: |
           RES=utils-support-native-iperf/src/main/resources/native/iperf
-          if [ "${{ matrix.build_os }}" = "windows" ]; then
-            echo "::error::windows: build.bat 成功退出但产物 chuaiperf.dll 不存在"
-            {
-              echo '### native/iperf 目录内容（Windows）'
-              echo '```'
-              find "$RES" -type f 2>/dev/null || echo "(目录不存在)"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          MLOG=utils-support-native-iperf/build-win.log
+          [ "${{ matrix.build_os }}" = "windows" ] || MLOG=utils-support-native-iperf/build-stdout.log
+          echo "::error title=iperf build produced no artifact::read $MLOG + compile.log below"
+          {
+            echo '### build log（尾 40 行）'
+            echo '```'
+            tail -40 "$MLOG" 2>/dev/null || echo "(构建日志不存在)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error::build: $line"
+          done < <(tail -40 "$MLOG" 2>/dev/null)
           if [ -f utils-support-native-iperf/src/main/c/iperf/compile.log ]; then
             {
               echo '### compile.log（尾 40 行）'
@@ -135,13 +144,8 @@ jobs:
             while IFS= read -r line; do
               [ -n "$line" ] && echo "::error::compile: $line"
             done < <(tail -40 "utils-support-native-iperf/src/main/c/iperf/compile.log")
-          else
-            echo "::error::diagnose: compile.log 不存在（构建未进入编译阶段）"
           fi
-          {
-            echo '### 产物目录内容'
-            find "$RES" -type f 2>/dev/null || true
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::native/iperf 目录内容：$(find "$RES" -type f 2>/dev/null | tr '\n' ' ' || echo '(目录不存在)')"
 
       - name: Verify artifact exists
         run: |

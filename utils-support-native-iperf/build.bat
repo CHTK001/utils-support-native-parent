@@ -123,11 +123,21 @@ if not exist !CL! (
 )
 
 set VCVARS=!VCINSTALLDIR!\VC\Auxiliary\Build\vcvarsall.bat
-if exist !VCVARS! (
-  call "!VCVARS!" x64 2>nul || echo 自动桥接环境模块失败
+if not exist "!VCVARS!" (
+  echo 找不到 vcvarsall.bat: !VCVARS!
+  exit /b 1
+)
+REM call 必须在顶层语句执行：写在 if 块内的 call 会被批处理解析器
+REM 吞掉后续语句（2026-12-08 CI 实证：块内 call 后脚本静默终止、exit 0）
+if exist "!VCVARS!" set "NEED_VCVARS=1"
+if "!NEED_VCVARS!"=="1" call "!VCVARS!" x64 >nul 2>&1
+where cl >nul 2>&1 || (
+  echo cl.exe 不在 PATH（vcvarsall 未生效）
+  exit /b 1
 )
 
-if not exist "!IPERF_SRC!\src\*.c" (
+REM if exist 不支持通配符，用 dir 判断源码 .c 是否齐全
+dir /b "!IPERF_SRC!\src\*.c" >nul 2>nul || (
   echo iperf 源码缺少 .c 文件
   exit /b 1
 )
