@@ -66,13 +66,18 @@ int chua_iperf_run(const char *host, int port, int direction, int seconds,
     uint64_t bytes = (test->reverse != 0) ? test->bytes_received : test->bytes_sent;
     double bits = (double)bytes * 8.0 / (double)seconds;
 
-    /* 3.16 的抖动/丢包在 interval_results 链表上：取最后一档的
+    /* 3.16 的抖动/丢包在 stream->result->interval_results 链表上：
+     * test 本身没有 result，聚合所有 stream 最后一个 interval 的
      * jitter，丢包率 = cnt_error / (packet_count + cnt_error) */
     double jitter = 0.0;
     double loss = 0.0;
-    if (test->result != NULL) {
+    struct iperf_stream *stream = NULL;
+    SLIST_FOREACH(stream, &test->streams, streams) {
+        if (stream->result == NULL) {
+            continue;
+        }
         struct iperf_interval_results *ir = NULL;
-        TAILQ_FOREACH(ir, &test->result->interval_results, irlistentries) {
+        TAILQ_FOREACH(ir, &stream->result->interval_results, irlistentries) {
             jitter = (double)ir->jitter;
             int64_t sent = ir->packet_count;
             int64_t errs = ir->cnt_error;
