@@ -233,6 +233,18 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
   fi
 fi
 
+# Windows 腿源码兼容补丁：Windows 非阻塞 connect 失败回
+# WSAEWOULDBLOCK（errno=EWOULDBLOCK），而 iperf 只判 errno ==
+# EINPROGRESS，超时连接/重试路径会把"连接中"误判成失败。
+# 只改三个引用点，unix 腿不动。
+if [ "$PLATFORM" = "windows" ]; then
+  for P in net.c iperf_tcp.c iperf_sctp.c; do
+    sed -i -e 's/errno == EINPROGRESS/(errno == EINPROGRESS || errno == EWOULDBLOCK)/g' \
+           -e 's/errno != EINPROGRESS/(errno != EINPROGRESS \&\& errno != EWOULDBLOCK)/g' \
+      "$IPERF_SRC/src/$P" || true
+  done
+fi
+
 # ------------------------------------------------------------
 # compile
 # ------------------------------------------------------------
