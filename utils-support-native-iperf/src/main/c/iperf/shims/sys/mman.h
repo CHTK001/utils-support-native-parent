@@ -34,4 +34,12 @@ static void *chua_mmap(void *addr, size_t length, int prot, int flags, int fd, o
 
 #define mmap(addr, length, prot, flags, fd, offset) \
     chua_mmap((addr), (length), (prot), (flags), (fd), (offset))
+
+/* munmap 与 chua_mmap 配对：释放 malloc 的缓冲。 */
+static void chua_munmap(void *addr, size_t length) {
+    (void) length;
+    free(addr);
+}
+
+#define munmap(addr, length) chua_munmap(addr, length)
 #endif

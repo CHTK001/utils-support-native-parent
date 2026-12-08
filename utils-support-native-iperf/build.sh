@@ -214,6 +214,8 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
       >> "$IPERF_SRC/src/iperf_config.h" || { echo "append HAVE_DAEMON failed" >&2; exit 1; }
     printf '\n#ifdef _WIN32\n#ifndef CHUA_CONFIG_EXTRAS\n#define CHUA_CONFIG_EXTRAS\nstatic inline int chua_daemon(int a, int b) { (void) a; (void) b; return 0; }\n#define daemon(a, b) chua_daemon(a, b)\n#endif\n#endif\n' \
       >> "$IPERF_SRC/src/iperf_config.h" || { echo "append daemon stub failed" >&2; exit 1; }
+    printf '\n#ifdef _WIN32\n#ifndef CHUA_CONFIG_EXTRAS\n#define CHUA_CONFIG_EXTRAS\n#include <sys/types.h>\n#include <stdio.h>\n/* htonll/ntohll：portable_endian.h 的 __WINDOWS__ 分支在 mingw 下未生效，\n * 补字节序宏（x86_64 小端，网络序需交换）。 */\n#define htonll(x) ((((unsigned long long)htonl(x)) << 32) + htonl((unsigned long long)(x) >> 32))\n#define ntohll(x) ((((unsigned long long)ntohl(x)) << 32) + ntohl((unsigned long long)(x) >> 32))\n/* getline/kill：mingw 不提供，实现见 shims/chua_compat.c（仅 Windows 腿编译） */\nssize_t chua_getline(char **lineptr, size_t *n, FILE *stream);\nint chua_kill(pid_t pid, int sig);\n#define getline(lineptr, n, stream) chua_getline(lineptr, n, stream)\n#define kill(pid, sig) chua_kill(pid, sig)\n#endif\n#endif\n' \
+      >> "$IPERF_SRC/src/iperf_config.h" || { echo "append compat extras failed" >&2; exit 1; }
     echo "iperf_config.h + version.h generated (template)"
   else
     echo "generating iperf_config.h via ./configure ..."
@@ -285,6 +287,13 @@ fi
 SHARED_OUT="$TARGET_DIR/${SHARED_PREFIX}${NAME}.${SHARED_EXT}"
 mkdir -p "$TARGET_DIR"
 
+# Windows 腿缺失的 POSIX 实现（getline/kill），unix 腿不需要
+if [ "$PLATFORM" = "windows" ]; then
+  COMPAT_CS="$SRC/shims/chua_compat.c"
+else
+  COMPAT_CS=""
+fi
+
 # iperf 自带 t_*.c 是单元测试（每个都有自己的 main），与 libiperf
 # 一起链接会 multiple definition of main，必须排除
 IPERF_CS=$(ls "$IPERF_SRC/src"/*.c | grep -v '/t_[a-z]*\.c$' || true)
@@ -298,6 +307,7 @@ echo "iperf sources: $(echo "$IPERF_CS" | wc -l) files"
     -o "$SHARED_OUT" \
     chuaiperf.c \
     $IPERF_CS \
+    $COMPAT_CS \
     $EXTRA_LIBS
 ) 2>"$SRC/compile.log" || {
   echo "compile failed; see $SRC/compile.log" >&2
