@@ -103,7 +103,12 @@ case "$MACHINE" in
 esac
 
 PLATFORM_DIR="${PLATFORM}-${ARCH}"
-# 输出路径与 IperfBridge 资源根 /native/iperf/<platformDir>/ 对齐
+# JNA 的 Windows 平台目录名是 win32-*（win32-x86_64），与构建内部名
+# windows 不同；映射后再拼输出路径，与 IperfBridge 资源根
+# /native/iperf/<platformDir>/ 对齐。
+if [ "$PLATFORM" = "windows" ]; then
+  PLATFORM_DIR="win32-${ARCH}"
+fi
 TARGET_DIR="$RES/iperf/$PLATFORM_DIR"
 echo "platform: $PLATFORM / $MACHINE / $ARCH"
 
