@@ -20,12 +20,15 @@ RES="$ROOT/src/main/resources/native"
 OPTION_IPERF=""
 OPTION_CLEAN=0
 OPTION_OFFLINE=0
+BUILD_OS=""
+BUILD_ARCH=""
 
 usage() {
-  echo "Usage: ./build.sh [options]"
+  echo "Usage: ./build.sh [options] [os [arch]]"
   echo "  --iperf DIR   iperf 源码 checkout 目录（含 src/）"
   echo "  --clean       remove generated native/<platform>/ libraries"
   echo "  --offline     never download iperf source (requires --iperf)"
+  echo "  os arch       覆盖目标平台（如 darwin x86_64 交叉编译）"
   echo "  -h, --help    show this help"
 }
 
@@ -43,14 +46,22 @@ while [ $# -gt 0 ]; do
     -h|--help)
       usage; exit 0 ;;
     *)
-      echo "unknown argument: $1" >&2; usage; exit 2 ;;
+      # 位置参数：os arch（CI 矩阵用），多余的按未知参数报错
+      if [ -z "$BUILD_OS" ]; then
+        BUILD_OS="$1"
+      elif [ -z "$BUILD_ARCH" ]; then
+        BUILD_ARCH="$1"
+      else
+        echo "unknown argument: $1" >&2; usage; exit 2
+      fi
+      shift ;;
   esac
 done
 
 if [ "$OPTION_CLEAN" -eq 1 ]; then
   echo "== remove generated native libraries =="
   shopt -s nullglob
-  for d in "$RES"/*; do
+  for d in "$RES"/iperf/*; do
     if [ -d "$d" ] && { [ -f "$d/libchuaiperf.so" ] || [ -f "$d/libchuaiperf.dylib" ] || [ -f "$d/chuaiperf.dll" ]; }; then
       rm -rf "$d"
       echo "removed: $d"
@@ -63,13 +74,27 @@ fi
 # ------------------------------------------------------------
 # platform
 # ------------------------------------------------------------
-MACHINE="${MACHINE:-$(uname -m)}"
-case "$(uname -s)" in
-  Linux*)  PLATFORM="linux" ;;
-  Darwin*) PLATFORM="darwin" ;;
-  CYGWIN*|MINGW*|MSYS*) PLATFORM="windows" ;;
-  *)       PLATFORM="unknown" ;;
-esac
+if [ -n "$BUILD_OS" ]; then
+  case "$BUILD_OS" in
+    linux)   PLATFORM="linux" ;;
+    darwin)  PLATFORM="darwin" ;;
+    windows) PLATFORM="windows" ;;
+    *)       echo "unsupported build os: $BUILD_OS" >&2; exit 2 ;;
+  esac
+else
+  case "$(uname -s)" in
+    Linux*)  PLATFORM="linux" ;;
+    Darwin*) PLATFORM="darwin" ;;
+    CYGWIN*|MINGW*|MSYS*) PLATFORM="windows" ;;
+    *)       PLATFORM="unknown" ;;
+  esac
+fi
+
+if [ -n "$BUILD_ARCH" ]; then
+  MACHINE="$BUILD_ARCH"
+else
+  MACHINE="${MACHINE:-$(uname -m)}"
+fi
 
 case "$MACHINE" in
   x86_64|amd64) ARCH="x86_64" ;;
@@ -78,7 +103,8 @@ case "$MACHINE" in
 esac
 
 PLATFORM_DIR="${PLATFORM}-${ARCH}"
-TARGET_DIR="$RES/$PLATFORM_DIR"
+# 输出路径与 IperfBridge 资源根 /native/iperf/<platformDir>/ 对齐
+TARGET_DIR="$RES/iperf/$PLATFORM_DIR"
 echo "platform: $PLATFORM / $MACHINE / $ARCH"
 
 if [ "$PLATFORM" = "windows" ]; then
@@ -125,6 +151,7 @@ fi
 # ------------------------------------------------------------
 # compile
 # ------------------------------------------------------------
+ARCH_FLAG=""
 if [ "$PLATFORM" = "linux" ]; then
   CC="${CC:-gcc}"
   SHARED_FLAG="-shared -fPIC"
@@ -137,6 +164,8 @@ elif [ "$PLATFORM" = "darwin" ]; then
   SHARED_PREFIX="lib"
   SHARED_EXT="dylib"
   EXTRA_LIBS="-lpthread -lm"
+  # 交叉编译（如 arm64 主机编 x86_64）：clang -arch 显式指定目标架构
+  ARCH_FLAG="-arch $ARCH"
 else
   echo "unsupported platform: $PLATFORM" >&2
   exit 1
@@ -151,7 +180,7 @@ echo "iperf sources: $(echo "$IPERF_CS" | wc -l) files"
 
 (
   cd "$SRC"
-  $CC $SHARED_FLAG -O2 -std=gnu11 \
+  $CC $ARCH_FLAG $SHARED_FLAG -O2 -std=gnu11 \
     -I"$IPERF_SRC/src" \
     -o "$SHARED_OUT" \
     chuaiperf.c \

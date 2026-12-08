@@ -45,7 +45,7 @@ goto :parseloop
 
 if !CLEAN!==1 (
   echo 清除已生成的 native 产物
-  for /F "usebackq delims=" %%d in (`dir /B /AD "%RES%\*" 2^>nul`) do (
+  for /F "usebackq delims=" %%d in (`dir /B /AD "%RES%\iperf\*" 2^>nul`) do (
     if exist "%%d\chuaiperf.dll" del "%%d\chuaiperf.dll"
     if exist "%%d\libchuaiperf.so" del "%%d\libchuaiperf.so"
     if exist "%%d\libchuaiperf.dylib" del "%%d\libchuaiperf.dylib"
@@ -92,7 +92,8 @@ if not exist "!IPERF_SRC!\src\iperf_api.h" (
 REM ============================================================
 REM 2. 平台与 MSVC
 REM ============================================================
-set TARGET_DIR=%RES%\windows-x86_64
+REM 输出路径与 IperfBridge 资源根 /native/iperf/<platformDir>/ 对齐（Windows 沿用 JNA 旧名 win32-x86-64）
+set TARGET_DIR=%RES%\iperf\win32-x86-64
 if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
 set SHARED_OUT=%TARGET_DIR%\%NAME%.dll
 echo 平台: windows x86_64

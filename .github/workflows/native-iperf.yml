@@ -1,0 +1,285 @@
+name: native-iperf
+
+# 四平台交叉编译 + 导出符号断言 + JNI 运行时冒烟（自包含，无项目依赖）。
+# 产物回填到分支 build/iperf-native-artifacts，由维护者合并到 main。
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_back:
+        description: '构建通过后把四平台产物提交回仓库（默认否）'
+        required: false
+        type: boolean
+        default: false
+  push:
+    paths:
+      - 'utils-support-native-iperf/**'
+      - '.github/workflows/native-iperf.yml'
+  pull_request:
+    paths:
+      - 'utils-support-native-iperf/**'
+      - '.github/workflows/native-iperf.yml'
+
+concurrency:
+  # group 带上事件类型：push 与 workflow_dispatch 落在不同的组，手动触发的 run
+  # 就不会被随后的 push 取消。concurrency 对**所有**触发器生效、同组即互相取消。
+  group: iperf-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runs-on: windows-2022
+            build_os: windows
+            build_arch: x86_64
+            lib: chuaiperf.dll
+            # `file` 对 PE 的描述串
+            file_expect: 'PE32\+.*x86-64'
+            smoke: true
+          - platform: linux-x86_64
+            runs-on: ubuntu-22.04
+            build_os: linux
+            build_arch: x86_64
+            lib: libchuaiperf.so
+            file_expect: 'ELF 64-bit.*x86-64'
+            smoke: true
+          - platform: darwin-x86_64
+            # macos-15 主机是 arm64，x86_64 dylib 由 build.sh 的 clang -arch x86_64
+            # 交叉编译产出；本机 python 是 arm64，装不上 x86_64 dylib，这一腿只校验
+            # 架构与导出
+            runs-on: macos-15
+            build_os: darwin
+            build_arch: x86_64
+            lib: libchuaiperf.dylib
+            file_expect: 'Mach-O 64-bit.*x86_64'
+            smoke: false
+          - platform: darwin-aarch64
+            runs-on: macos-15
+            build_os: darwin
+            build_arch: aarch64
+            lib: libchuaiperf.dylib
+            # `file` 把 arm64 写成 arm64，而 build.sh 归一化后的目录名是 aarch64
+            file_expect: 'Mach-O 64-bit.*arm64'
+            smoke: true
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runs-on }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          if [ "${{ matrix.build_os }}" = "windows" ]; then
+            cl 2>&1 | head -2 || true
+          elif [ "${{ matrix.build_os }}" = "darwin" ]; then
+            clang --version | head -1
+            uname -m
+          else
+            gcc --version | head -1
+          fi
+          python3 --version
+
+      - name: Build (MSVC via build.bat)
+        if: matrix.build_os == 'windows'
+        shell: cmd
+        run: |
+          call utils-support-native-iperf\build.bat
+
+      - name: Build (gcc / clang via build.sh)
+        if: matrix.build_os != 'windows'
+        run: |
+          chmod +x utils-support-native-iperf/build.sh
+          ./utils-support-native-iperf/build.sh \
+            "${{ matrix.build_os }}" "${{ matrix.build_arch }}"
+
+      - name: Verify artifact exists
+        run: |
+          path="utils-support-native-iperf/src/main/resources/native/iperf/${{ matrix.platform }}/${{ matrix.lib }}"
+          test -f "$path" || { echo "ASSERT FAIL missing artifact: $path"; exit 1; }
+          ls -la "$path"
+          echo "LIB_PATH=$path" >> "$GITHUB_ENV"
+
+      - name: Check exports
+        # 不用 nm：Windows Git Bash 的 nm 不解析 PE/COFF（只往 stderr 写
+        # "no symbols"，退出码却是 0），所以 `nm -gU ... || nm -g ...` 的兜底是
+        # 死代码、exports.txt 恒为空。改成对二进制做「整 token 精确匹配」：
+        # tr 把所有非标识符字节（含 NUL、换行）替换成换行，每行恰好一个完整
+        # 标识符，再用 grep -qxF 要求整行相等。
+        # Mach-O 的 C 符号带一个前导下划线（dyld 解析时剥掉），故匹配集合并入
+        # 「去掉一个前导下划线」的形式，同一份清单四平台通用。
+        run: |
+          LC_ALL=C tr -c 'A-Za-z0-9_' '\n' < "$LIB_PATH" | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols.txt"
+          sed -e 's/^_//' "$RUNNER_TEMP/symbols.txt" \
+            | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols_norm.txt"
+          cat "$RUNNER_TEMP/symbols.txt" "$RUNNER_TEMP/symbols_norm.txt" \
+            | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols_match.txt"
+          {
+            echo "### ${{ matrix.platform }} 导出的标识符（前 40 个，共 $(wc -l < "$RUNNER_TEMP/symbols.txt") 个）"
+            echo '```'
+            head -40 "$RUNNER_TEMP/symbols.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for sym in chua_iperf_version chua_iperf_run; do
+            if grep -qxF -- "$sym" "$RUNNER_TEMP/symbols_match.txt"; then
+              echo "ASSERT ok   export $sym"
+            else
+              echo "ASSERT FAIL missing export: $sym"
+              exit 1
+            fi
+          done
+
+      - name: Check architecture
+        # 直读容器头而不是信扩展名：库名与实际架构不符时，只有二进制头说了算。
+        run: |
+          file "$LIB_PATH"
+          file "$LIB_PATH" | grep -qE '${{ matrix.file_expect }}' \
+            || { echo "ASSERT FAIL architecture mismatch, expected /${{ matrix.file_expect }}/"; exit 1; }
+          echo "ASSERT ok   architecture"
+          if [ "${{ matrix.build_os }}" = "darwin" ]; then
+            lipo -info "$LIB_PATH"
+            lipo -archs "$LIB_PATH"
+          fi
+
+      - name: Runtime smoke (dlopen + dlsym + version probe)
+        # 整 token 匹配只证明名字出现在文件里，不证明库能加载、动态链接器能解析
+        # 该名字、函数可调用。这一步补上这三件事。
+        # chua_iperf_version 是纯只读探针；chua_iperf_run 传 NULL host，C 侧
+        # 有空指针防护（返回 -1 且 out 写 ERR=invalid arguments），不会崩。
+        if: matrix.smoke != false
+        run: |
+          python3 - "$LIB_PATH" <<'PY'
+          import ctypes
+          import sys
+
+          lib_path = sys.argv[1]
+          try:
+              lib = ctypes.CDLL(lib_path)
+          except OSError as exc:
+              print(f"ASSERT FAIL dlopen: {exc}")
+              sys.exit(1)
+          print(f"ASSERT ok   dlopen {lib_path}")
+
+          failures = 0
+
+          try:
+              version = lib.chua_iperf_version
+          except AttributeError:
+              print("ASSERT FAIL dlsym missing: chua_iperf_version")
+              sys.exit(1)
+          text = version()
+          if not text or not text.startswith(b"chuaiperf"):
+              print(f"ASSERT FAIL chua_iperf_version() = {text!r}")
+              failures += 1
+          else:
+              print(f"ASSERT ok   chua_iperf_version() = {text.decode()}")
+
+          try:
+              run_fn = lib.chua_iperf_run
+          except AttributeError:
+              print("ASSERT FAIL dlsym missing: chua_iperf_run")
+              sys.exit(1)
+          run_fn.restype = ctypes.c_int
+          run_fn.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+                            ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+          buf = ctypes.create_string_buffer(512)
+          rc = run_fn(None, 0, 0, 1, buf, 512)
+          if rc != -1:
+              print(f"ASSERT FAIL chua_iperf_run(NULL...) = {rc}, expected -1")
+              failures += 1
+          else:
+              print(f"ASSERT ok   chua_iperf_run(NULL...) = {rc} (guarded)")
+
+          if failures:
+              print(f"IPERF_SMOKE_FAILED failures={failures}")
+              sys.exit(1)
+          print("IPERF_SMOKE_OK")
+          PY
+
+      - name: Stage artifact for upload
+        run: |
+          rm -rf stage
+          mkdir -p stage/native/iperf/${{ matrix.platform }}
+          cp "$LIB_PATH" stage/native/iperf/${{ matrix.platform }}/
+          ls -la stage/native/iperf/${{ matrix.platform }}
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}-iperf
+          path: stage/native
+          if-no-files-found: error
+
+  collect:
+    name: commit artifacts back
+    needs: build
+    # always() 保证部分平台失败时成功平台的产物仍能回填。
+    if: >-
+      always()
+      && (github.event_name == 'push'
+          || (github.event_name == 'workflow_dispatch' && inputs.commit_back))
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-iperf'
+          path: dl
+          merge-multiple: true
+      - name: Report build outcome per platform
+        run: |
+          {
+            echo "### 已回填的产物"
+            echo '```'
+            find dl -name '*.so' -o -name '*.dylib' -o -name '*.dll' 2>/dev/null | sed 's#^dl/##' || true
+            echo '```'
+            echo ""
+            echo "build job: ${{ needs.build.result }}；产物推送到分支 \`build/iperf-native-artifacts\`，请维护者合并回 main。"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Place artifacts and push branch
+        env:
+          ARTIFACT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 关键点：这个步骤以前以一句 cat "$LOG" 结尾（恒返回 0），且 set +e 关掉了
+          # errexit，于是 push 失败时 job 照样报 success。实测 run 36524604806：
+          # 日志里明写 "error: failed to push some refs ... Updates were rejected"，
+          # 而该 job 的结论是 success —— 正是本轮反复出现的那类「假绿」。
+          #
+          # 这里保留 set +e 是为了让失败时也能把日志打出来（诊断优先），
+          # 但末尾显式 exit "$rc" 把真实退出码透传出去，失败会让本 job 变红。
+          # 不能简单删掉 set +e：GitHub 的 bash 默认带 -e -o pipefail，
+          # 那样管道一失败就提前中止，日志和退出码都取不到。
+          set +e
+          LOG="$RUNNER_TEMP/commit.log"
+          BRANCH="build/iperf-native-artifacts"
+          REPO_DIR="utils-support-native-iperf/src/main/resources/native/iperf"
+          {
+            mkdir -p "$REPO_DIR"
+            cp -R dl/. "$REPO_DIR/"
+            git config user.name  "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add "$REPO_DIR"
+            if git diff --cached --quiet; then
+              echo "产物与仓库一致，无需提交"
+            else
+              echo "产物有变化（入库产物与本次源码构建不一致）："
+              git diff --cached --stat
+              git commit -m "由 native-iperf workflow 自动回填多平台动态库"
+              # --force 与其余模块的 workflow 一致：该分支是 CI 独占的产物暂存分支，
+              # 不加 --force 会在分支已存在且分叉后永久推不上去。
+              git push --force \
+                "https://x-access-token:${ARTIFACT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+                "HEAD:refs/heads/${BRANCH}"
+            fi
+          } 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          echo "----- 提交结果（退出码 $rc）-----"
+          cat "$LOG"
+          exit "$rc"
