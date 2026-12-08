@@ -582,6 +582,10 @@ pub enum ActionKind {
     SetAffinity,
     /// 关闭句柄 / fd。
     CloseHandle,
+    /// 释放指定进程的工作集（Windows `EmptyWorkingSet`）。
+    EmptyWorkingSet,
+    /// 释放全系统工作集（Windows `NtSetSystemInformation(MemoryEmptyWorkingSets)`）。
+    EmptySystemWorkingSets,
 }
 
 /// D3 动作结果。

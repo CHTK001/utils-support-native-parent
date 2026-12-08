@@ -59,6 +59,10 @@ jobs:
           - linux-x86_64
           - darwin-x86_64
           - darwin-aarch64
+        exclude:
+          # Windows 指标已改由 utils-support-native-sysinformer 提供，metrics 不再产出 Windows 制品。
+          - module: utils-support-native-metrics
+            platform: windows-x86_64
     name: ${{ matrix.module }} / ${{ matrix.platform }}
     # macos-15 只能跑 arm64：darwin-x86_64 一腿仅做交叉编译与导出/架构断言
     runs-on: >-
@@ -341,6 +345,17 @@ jobs:
               lib.free_string.argtypes = [c_void_p]
               lib.free_string(None)
               print("ASSERT ok   free_string(NULL) 未崩溃")
+              # pw_version 是 Java FFM 门面 HeadlessRustBridge 加载后第一件要读的东西：
+              # 它返回静态常量串（无需释放），只要库能 dlopen 就必然可调用。
+              # 断言前缀而不比对全串 —— 版本号随 CARGO_PKG_VERSION 演进。
+              lib.pw_version.restype = c_char_p
+              v = lib.pw_version()
+              got = v.decode() if v else ""
+              if got.startswith("headless-rust/"):
+                  print(f"ASSERT ok   pw_version() = {got}")
+              else:
+                  print(f"ASSERT FAIL pw_version() = {got!r}")
+                  failures += 1
           elif module == "smb":
               lib.smb_server_free_string.argtypes = [c_void_p]
               lib.smb_server_free_string(None)

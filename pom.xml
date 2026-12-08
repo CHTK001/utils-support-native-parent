@@ -34,6 +34,7 @@
         <module>utils-support-native-nmap</module>
         <module>utils-support-native-sysinformer</module>
         <module>utils-support-native-sysinformer-java8</module>
+        <module>utils-support-native-sysinformer-osgi-bundle</module>
         <module>utils-support-native-needle</module>
         <module>utils-support-native-libjpeg-turbo</module>
         <module>utils-support-native-imageopt</module>
@@ -41,7 +42,6 @@
         <module>utils-support-native-papersharp</module>
         <module>utils-support-native-anydoc</module>
         <module>utils-support-native-iperf</module>
-        <module>utils-support-native-cmd</module>
 </modules>
 
     <repositories>

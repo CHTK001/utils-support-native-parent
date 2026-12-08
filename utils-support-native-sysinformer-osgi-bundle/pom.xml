@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chua</groupId>
+        <artifactId>utils-support-native-parent</artifactId>
+        <version>4.0.0.43</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>utils-support-native-sysinformer-osgi-bundle</artifactId>
+    <packaging>jar</packaging>
+    <name>Utils Support Native SysInformer OSGi Bundle</name>
+    <description>
+        System Informer 采集能力的 OSGi bundle 形态：把 utils-support-native-sysinformer
+        的 Java 绑定、四平台动态库与 SPI 索引打进一个 bundle，供 Felix 按坐标安装 / 升级 / 卸载。
+        宿主侧 spring-support-osgi-starter 的 BundleSpiAutoPublisher 在 bundle 进入 ACTIVE
+        后自动发布 SysInformerSpi，卸载时摘除。
+
+        只做「打包 + manifest」：Java 代码与动态库都来自 utils-support-native-sysinformer，
+        本模块不复写任何实现（避免同一能力两份实现）。
+    </description>
+
+    <properties>
+        <!-- OSGi manifest 头 -->
+        <bundle.symbolic.name>com.chua.native.sysinformer</bundle.symbolic.name>
+        <!-- 导出给宿主使用的包：只有 SPI 实现与绑定门面是对外契约 -->
+        <bundle.export.package>com.chua.nativesysinformer.support</bundle.export.package>
+    </properties>
+
+    <dependencies>
+        <!--
+          唯一实现来源：Java 绑定（SysInformerNative / SysInformerSpiImpl）、
+          四平台动态库（native/<platform>/）与 SPI 索引都在这里。
+          provided：运行时由宿主 bundle（common-starter / SPI 契约）提供，
+          打进本 bundle 会造成同一契约两份类。
+        -->
+        <dependency>
+            <groupId>com.chua</groupId>
+            <artifactId>utils-support-native-sysinformer</artifactId>
+            <version>${project.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <!-- SPI 契约（SysInformerSpi / NativeService）的直接来源，编译期需要 -->
+        <dependency>
+            <groupId>com.chua</groupId>
+            <artifactId>utils-support-common-starter</artifactId>
+            <version>${utils.version}</version>
+            <scope>provided</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!--
+              从 utils-support-native-sysinformer 的 jar 里取出 Java 类与动态库，
+              平铺到本模块的 classes 目录，再由 jar 插件按 Bundle-ClassPath 打包。
+              不用 shade：shade 会把 provided 依赖的 MANIFEST 特征一起吞掉。
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>unpack-sysinformer</id>
+                        <phase>prepare-package</phase>
+                        <goals><goal>unpack</goal></goals>
+                        <configuration>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>com.chua</groupId>
+                                    <artifactId>utils-support-native-sysinformer</artifactId>
+                                    <version>${project.version}</version>
+                                    <outputDirectory>${project.build.directory}/bundle-content</outputDirectory>
+                                    <includes>
+                                        com/chua/nativesysinformer/**,
+                                        META-INF/extensions/**,
+                                        native/**
+                                    </includes>
+                                </artifactItem>
+                            </artifactItems>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <configuration>
+                    <classesDirectory>${project.build.directory}/bundle-content</classesDirectory>
+                    <archive>
+                        <manifestEntries>
+                            <Bundle-ManifestVersion>2</Bundle-ManifestVersion>
+                            <Bundle-SymbolicName>${bundle.symbolic.name}</Bundle-SymbolicName>
+                            <Bundle-Version>${project.version}</Bundle-Version>
+                            <Bundle-Name>System Informer Native Collector</Bundle-Name>
+                            <!--
+                              manifest 值必须是 ASCII：JAR manifest 按 UTF-8 字节写入，
+                              Felix/OSGi 读取时按 ISO-8859-1 解码，中文会变成乱码。
+                              描述性中文放在 README 与代码注释里，不进 manifest。
+                            -->
+                            <Bundle-Description>System Informer cross-platform native metrics collector (cdylib + Panama FFM)</Bundle-Description>
+                            <!--
+                              刻意不声明 Bundle-NativeCode：
+                              本 bundle 的动态库由 SysInformerNative 用 NativeLoader 抽取到
+                              java.io.tmpdir/chua-native/sysinformer/ 后，经
+                              SymbolLookup.libraryLookup(路径) 直接 dlopen，**不经过 OSGi 的
+                              native code 解析链**。声明该头只会引入平台匹配失败的风险：
+                              Felix 的 NativeLibraryClause 对子句侧只做归一化比较，
+                              osname=Windows10 在 Windows 11 / Server 2019 上归一后不相等，
+                              processor=amd64 与能力侧的 x86-64 也不相等；非 optional 的
+                              Bundle-NativeCode 任一子句都不匹配时，Felix 会以解析失败拒绝安装。
+                              删掉它，bundle 在任何平台上都能正常解析，库照常按路径加载。
+                            -->
+                            <Export-Package>${bundle.export.package}</Export-Package>
+                            <!--
+                              SPI 契约与 native 工具来自宿主 bundle，用 Import-Package 声明依赖。
+                              不写 DynamicImport-Package：那会让所有包都按需解析，
+                              掩盖真实的依赖缺口（比如漏装 common-starter）。
+                              java.* 不声明：OSGi 规范里它恒定由引导类加载器提供，
+                              写进 Import-Package 反而可能在部分框架上解析失败。
+                            -->
+                            <Import-Package>com.chua.common.support.nativeapi,com.chua.common.support.spi.annotations,com.chua.common.support.utils,com.fasterxml.jackson.databind,org.slf4j</Import-Package>
+                            <!-- 内嵌 jackson 会与宿主抢类，这里明确不导入 -->
+                            <Bundle-RequiredExecutionEnvironment>JavaSE-25</Bundle-RequiredExecutionEnvironment>
+                        </manifestEntries>
+                    </archive>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

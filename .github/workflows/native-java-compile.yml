@@ -198,14 +198,22 @@ jobs:
           FX=utils-support-native-sysinformer/src/ci-fixture
           GAV=utils-support-common-starter-$UTILS_VER
           OSGI_GAV=utils-support-osgi-bundle-starter-$UTILS_VER
+          CRAWLER_GAV=utils-support-crawler-starter-$UTILS_VER
           # **2026-11-26**：4.0.0.51 的 common-starter pom 新增了一条 com.chua 依赖
           # `utils-support-osgi-bundle-starter`（OSGi 契约，0211 sync 引入），
           # 它同样只在 GitHub Packages 之外无处可得（aliyun 404 / github 401）。
           # 只装 common-starter 时，`mvn package` 会在**交付物核对**步因解析不到
           # 该坐标而失败 —— 而全反应堆编译步把它归为「环境阻塞」只打 warning，
           # 于是一个真实缺口被伪装成「环境问题」。故它必须一并作为夹具。
+          #
+          # **2026-12-07**：headless 模块新增 Java FFM 门面，其 pom 依赖
+          # `utils-support-crawler-starter`（提供 SpiderFetcher / SpiderParser 契约
+          # 与 BrowserSpiderFetcher / BrowserSpiderParser 基类）。该坐标同样只在
+          # GitHub Packages 之外无处可得，故一并作为夹具，否则 headless 的 Java
+          # 侧在 CI 上同样被误判为「环境阻塞」。
           for f in "$GAV.jar" "$GAV.pom" \
                    "$OSGI_GAV.jar" "$OSGI_GAV.pom" \
+                   "$CRAWLER_GAV.jar" "$CRAWLER_GAV.pom" \
                    "utils-support-core-parent-$UTILS_VER.pom" \
                    "utils-support-parent-starter-$UTILS_VER.pom"; do
             [ -f "$FX/$f" ] || { echo "::error title=ci-fixture 与 utils.version 不一致::缺少 $FX/$f —— 请用本机新构建的构件刷新 ci-fixture"; exit 1; }
@@ -217,6 +225,8 @@ jobs:
           # 上一轮可能已留下同坐标的旧字节，不清理则「装入」变成覆盖旧值。
           OREP="${HOME}/.m2/repository/com/chua/utils-support-osgi-bundle-starter/$UTILS_VER"
           [ -d "$OREP" ] && rm -rf "$OREP"
+          CREP="${HOME}/.m2/repository/com/chua/utils-support-crawler-starter/$UTILS_VER"
+          [ -d "$CREP" ] && rm -rf "$CREP"
 
           # ---- 装入全部夹具：依赖 jar + **父链 pom** ------------------
           #
@@ -246,6 +256,7 @@ jobs:
 
           install_fixture utils-support-common-starter "$FX/$GAV.jar"
           install_fixture utils-support-osgi-bundle-starter "$FX/$OSGI_GAV.jar"
+          install_fixture utils-support-crawler-starter "$FX/$CRAWLER_GAV.jar"
           install_fixture utils-support-core-parent ""
           install_fixture utils-support-parent-starter ""
 
@@ -258,6 +269,10 @@ jobs:
           echo "  安装后 osgi jar 大小 = $OGOT"
           [ "$OGOT" = "$(wc -c < "$FX/$OSGI_GAV.jar")" ] || {
             echo "::error title=装入的 osgi 夹具与提交的夹具不一致::装入 $OGOT 字节 / 提交 $(wc -c < "$FX/$OSGI_GAV.jar") 字节"; exit 1; }
+          CGOT=$(wc -c < "$CREP/$CRAWLER_GAV.jar")
+          echo "  安装后 crawler jar 大小 = $CGOT"
+          [ "$CGOT" = "$(wc -c < "$FX/$CRAWLER_GAV.jar")" ] || {
+            echo "::error title=装入的 crawler 夹具与提交的夹具不一致::装入 $CGOT 字节 / 提交 $(wc -c < "$FX/$CRAWLER_GAV.jar") 字节"; exit 1; }
           echo "FIXTURE_INSTALLED version=$UTILS_VER"
 
       - name: Java 侧编译（native-parent 全反应堆）

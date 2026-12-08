@@ -12,6 +12,8 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -73,14 +75,37 @@ public final class SysInformerNative {
     private static final MethodHandle VERSION;
 
     /**
+     * 原生库路径（抽取后的绝对路径），供排障与 OSGi 场景复核。
+     */
+    private static final String LIBRARY_PATH;
+
+    /**
+     * 承载 {@code SymbolLookup.libraryLookup} 的共享 Arena。
+     *
+     * <p>符号句柄的生命周期必须覆盖整个进程，故用 {@code ofShared()} 且不关闭；
+     * 用 confined/auto arena 会在方法返回后失效，导致后续 MethodHandle 调用崩溃。</p>
+     */
+    private static final Arena LIBRARY_ARENA = Arena.ofShared();
+
+    /**
      * 加载原生库并绑定三个导出。
      */
     static {
-        NativeLoader.of(LIBRARY_NAME)
-                .glob(NativeUtils.getLibraryFileName(LIBRARY_NAME))
-                .toTarget(NativeUtils.tempRoot().resolve(LIBRARY_NAME).toFile().getAbsolutePath())
-                .load();
-        SymbolLookup lookup = SymbolLookup.loaderLookup();
+        Path target = resolveTargetDir();
+        String fileName = NativeUtils.getLibraryFileName(LIBRARY_NAME);
+        Path libraryFile = target.resolve(fileName);
+        // 覆盖目录里已平铺好动态库时不再抽取（ONNX/安全软件拦截大 dll 时的兜底路径）
+        if (Files.notExists(libraryFile)) {
+            NativeLoader.of(LIBRARY_NAME)
+                    // 显式用本类的类加载器：OSGi 里线程上下文类加载器不是 bundle 的，
+                    // 走 TCCL 会在 bundle 内找不到 native/<platform>/ 资源
+                    .from(SysInformerNative.class.getClassLoader())
+                    .glob(fileName)
+                    .toTarget(target.toFile().getAbsolutePath())
+                    .load();
+        }
+        LIBRARY_PATH = libraryFile.toAbsolutePath().toString();
+        SymbolLookup lookup = libraryLookup(libraryFile);
         Linker linker = Linker.nativeLinker();
         CALL = linker.downcallHandle(
                 lookup.find("sysinformer_call")
@@ -94,6 +119,45 @@ public final class SysInformerNative {
                 lookup.find("sysinformer_version")
                         .orElseThrow(() -> new UnsatisfiedLinkError("符号未找到: sysinformer_version")),
                 FunctionDescriptor.of(ValueLayout.ADDRESS));
+    }
+
+    /**
+     * 解析动态库落点目录。
+     *
+     * <p>优先 {@code -Dchua.sysinformer.native.path}（该目录下应已平铺好动态库）；
+     * 未配置时落到 {@code java.io.tmpdir/chua-native/sysinformer}。</p>
+     *
+     * @return 落点目录
+     */
+    private static Path resolveTargetDir() {
+        String override = System.getProperty("chua.sysinformer.native.path");
+        if (override != null && !override.isBlank()) {
+            return Path.of(override.trim());
+        }
+        return NativeUtils.tempRoot().resolve(LIBRARY_NAME);
+    }
+
+    /**
+     * 按文件路径解析导出符号。
+     *
+     * <p><b>不能用 {@code SymbolLookup.loaderLookup()}：</b>它只查「与调用方类加载器关联」
+     * 的本地库。{@code NativeLoader}/{@code NativeUtils} 属于 common-starter，其
+     * {@code System.load} 注册在 common-starter 的类加载器名下；本类在 OSGi 里由 bundle
+     * 类加载器加载，两者不一致时 {@code loaderLookup()} 查不到任何符号（表现为
+     * {@code 符号未找到: sysinformer_call}）。{@code libraryLookup} 直接按路径打开，
+     * 与类加载器无关，普通 classpath 与 OSGi 两种形态都成立。</p>
+     *
+     * @param libraryFile 动态库文件
+     * @return 符号查找器
+     */
+    private static SymbolLookup libraryLookup(Path libraryFile) {
+        try {
+            return SymbolLookup.libraryLookup(libraryFile, LIBRARY_ARENA);
+        } catch (Throwable e) {
+            // 原生镜像等不支持按路径打开时退回 loaderLookup（两者类加载器一致的场景）
+            log.debug("[sysinformer] libraryLookup 不可用，回退 loaderLookup: {}", e.toString());
+            return SymbolLookup.loaderLookup();
+        }
     }
 
     /**
@@ -238,6 +302,17 @@ public final class SysInformerNative {
         } catch (Throwable e) {
             throw new IllegalStateException("sysinformer 取版本失败", e);
         }
+    }
+
+    /**
+     * 动态库实际落点（排障用）。
+     *
+     * <p>前端「客户端能力」页与后端降级日志都据此回答「这个进程到底加载了哪一份库」。</p>
+     *
+     * @return 动态库绝对路径
+     */
+    public static String libraryPath() {
+        return LIBRARY_PATH;
     }
 
     /**

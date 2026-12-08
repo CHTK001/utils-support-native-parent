@@ -26,7 +26,8 @@ detect_arch() {
 # 平台矩阵必须覆盖 native-matrix.yml 声明的四个平台。
 TARGET=""
 case "$OS_TYPE-$ARCH" in
-    windows-x86_64)   TARGET="x86_64-pc-windows-msvc";   EXT="dll"   ; PLATFORM_DIR="windows-x86_64" ;;
+    # Windows 指标已改由 utils-support-native-sysinformer 提供，本模块不再产出 Windows 制品。
+    windows-*) echo "Unsupported: Windows 指标由 utils-support-native-sysinformer 提供，本模块不构建 Windows 产物" >&2; exit 1 ;;
     linux-x86_64)     TARGET="x86_64-unknown-linux-gnu"; EXT="so"    ; PLATFORM_DIR="linux-x86_64" ;;
     linux-aarch64)    TARGET="aarch64-unknown-linux-gnu"; EXT="so"    ; PLATFORM_DIR="linux-aarch64" ;;
     darwin-x86_64)    TARGET="x86_64-apple-darwin";      EXT="dylib" ; PLATFORM_DIR="darwin-x86_64" ;;
@@ -42,7 +43,6 @@ cargo build --release --target "$TARGET"
 # 仓库里已入库的旧产物，而不是本次构建结果，校验等于失效。
 # 本模块 Rust 源码在 src/rust 下，产物目录在 src/main/resources/native，所以回退到 ../main。
 LIB_FILE="target/$TARGET/release/libmetrics_native.$EXT"
-if [ "$OS_TYPE" = "windows" ]; then LIB_FILE="target/$TARGET/release/metrics_native.$EXT"; fi
 if [ ! -f "$LIB_FILE" ]; then
   echo "ERROR: build finished but artifact not found: $LIB_FILE" >&2
   exit 1

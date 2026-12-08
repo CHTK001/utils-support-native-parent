@@ -19,6 +19,11 @@ public final class NativeMetricsSpi implements MetricsNativeSpi {
 
     @Override
     public boolean available() {
+        // Windows 指标改由 utils-support-native-sysinformer 提供；本模块不再产出 Windows 制品，
+        // 即使 classpath 里残留旧 jar，也不在 Windows 上声明可用，避免把缺失误判为可用。
+        if (System.getProperty("os.name", "").toLowerCase().contains("win")) {
+            return false;
+        }
         return delegate != null;
     }
 

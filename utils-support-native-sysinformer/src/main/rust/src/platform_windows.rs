@@ -24,7 +24,12 @@ use crate::PLATFORM;
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
     Thread32First, Thread32Next, MODULEENTRY32W, PROCESSENTRY32W, THREADENTRY32,
@@ -35,7 +40,7 @@ use windows::Win32::System::Threading::{
     GetProcessIoCounters, GetProcessTimes, IsWow64Process, OpenProcess,
     SetPriorityClass, SetProcessAffinityMask, TerminateProcess, IO_COUNTERS,
     PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_TERMINATE,
+    PROCESS_TERMINATE, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, OpenProcessToken,
 };
 
 /// NT 状态码：成功。
@@ -98,6 +103,11 @@ extern "system" {
     ) -> i32;
     fn NtSuspendProcess(process_handle: HANDLE) -> i32;
     fn NtResumeProcess(process_handle: HANDLE) -> i32;
+    fn NtSetSystemInformation(
+        system_information_class: u32,
+        system_information: *mut c_void,
+        system_information_length: u32,
+    ) -> i32;
 }
 
 /// 从 UTF-16 定长缓冲取到第一个 NUL 之前的字符串。
@@ -606,6 +616,34 @@ fn handles_of(pid: i32) -> Result<Vec<HandleInfo>, String> {
 ///
 /// # 返回值
 /// 动作结果
+
+/// 启用当前进程的一个令牌特权（系统级释放工作集需要 SeProfileSingleProcessPrivilege）。
+fn enable_privilege(name: windows::core::PCWSTR) -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
+            .is_err()
+        {
+            return false;
+        }
+        let mut luid = LUID::default();
+        if LookupPrivilegeValueW(None, name, &mut luid).is_err() {
+            let _ = CloseHandle(token);
+            return false;
+        }
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let r = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+        let _ = CloseHandle(token);
+        r.is_ok()
+    }
+}
+
 fn perform(kind: ActionKind, target: &str, arg: i64) -> Result<ActionResult, String> {
     let tid: i32 = target
         .parse()
@@ -653,6 +691,25 @@ fn perform(kind: ActionKind, target: &str, arg: i64) -> Result<ActionResult, Str
             let r = unsafe { SetProcessAffinityMask(h, mask) };
             unsafe { let _ = CloseHandle(h); };
             Ok(ok(r.is_ok(), r.err().map(|e| e.to_string())))
+        }
+        ActionKind::EmptyWorkingSet => {
+            let h = open_process(tid, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
+            let r = unsafe { EmptyWorkingSet(h) };
+            unsafe { let _ = CloseHandle(h); };
+            Ok(ok(r.is_ok(), r.err().map(|e| e.to_string())))
+        }
+        ActionKind::EmptySystemWorkingSets => {
+            // SystemMemoryListInformation = 80, MemoryEmptyWorkingSets = 2
+            let _ = enable_privilege(windows::core::w!("SeProfileSingleProcessPrivilege"));
+            let mut command: u32 = 2;
+            let rc = unsafe {
+                NtSetSystemInformation(80, &mut command as *mut _ as *mut c_void, 4)
+            };
+            Ok(ok(rc == 0, if rc == 0 {
+                None
+            } else {
+                Some(format!("NtSetSystemInformation=0x{:08x}", rc as u32))
+            }))
         }
         ActionKind::SuspendThread | ActionKind::ResumeThread | ActionKind::CloseHandle => Err(
             unsupported("action.exec 的该动作", PLATFORM).to_string(),
@@ -729,6 +786,8 @@ pub fn call(op: &str, args: &str) -> String {
                 "set_priority" => ActionKind::SetPriority,
                 "set_affinity" => ActionKind::SetAffinity,
                 "close_handle" => ActionKind::CloseHandle,
+                "empty_working_set" => ActionKind::EmptyWorkingSet,
+                "empty_system_working_sets" => ActionKind::EmptySystemWorkingSets,
                 other => return serde_json::to_string(&Envelope::<()>::err(format!("未知动作: {other}"))).unwrap_or_default(),
             };
             wrap(perform(kind, &target, arg)
@@ -908,10 +967,13 @@ fn sensors_of() -> Result<Vec<SensorInfo>, String> {
     use wmi::WMIConnection;
 
     let wmi = WMIConnection::new().map_err(|e| format!("连接 WMI 失败: {e}"))?;
+    // MSAcpi_ThermalZoneTemperature 位于 ROOT\WMI，默认连接是 ROOT\CIMV2
+    let wmi_acpi = WMIConnection::with_namespace_path("ROOT\\WMI")
+        .map_err(|e| format!("连接 ROOT\\WMI 失败: {e}"))?;
     let mut out = Vec::new();
 
     // 温度：返回值是开尔文的十倍
-    if let Ok(rows) = wmi.raw_query::<std::collections::HashMap<String, wmi::Variant>>(
+    if let Ok(rows) = wmi_acpi.raw_query::<std::collections::HashMap<String, wmi::Variant>>(
         "SELECT InstanceName, CurrentTemperature FROM MSAcpi_ThermalZoneTemperature",
     ) {
         for r in rows {
@@ -2474,6 +2536,8 @@ fn batteries_of() -> Vec<BatteryInfo> {
 /// 适配器列表
 fn gpus_of() -> Result<Vec<GpuInfo>, String> {
     let mut out = Vec::new();
+    // EnumDisplayDevicesW 会把同一适配器按显示路径重复返回；按适配器实例去重
+    let mut gpu_seen = std::collections::HashSet::new();
     for i in 0..16u32 {
         let mut dd = DisplayDeviceW::default();
         let ok = unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) };
@@ -2500,6 +2564,10 @@ fn gpus_of() -> Result<Vec<GpuInfo>, String> {
         } else {
             "unknown"
         };
+        let key = format!("{}|{}|{}", vendor, name, id);
+        if !gpu_seen.insert(key) {
+            continue;
+        }
         out.push(GpuInfo {
             vendor: vendor.to_string(),
             name,
