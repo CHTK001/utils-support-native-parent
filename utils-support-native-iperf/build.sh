@@ -188,7 +188,10 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
       || { echo "sed template failed" >&2; exit 1; }
     grep -c '^#define HAVE_' "$IPERF_SRC/src/iperf_config.h" \
       | grep -q '^13$' || { echo "unexpected macro count" >&2; exit 1; }
-    echo "iperf_config.h generated (template)"
+    # version.h 同为 configure 生成物（iperf_locale.c 引用 IPERF_VERSION）
+    sed -e 's/@PACKAGE_VERSION@/3.16/' "$IPERF_SRC/src/version.h.in" \
+      > "$IPERF_SRC/src/version.h" || { echo "sed version.h failed" >&2; exit 1; }
+    echo "iperf_config.h + version.h generated (template)"
   else
     echo "generating iperf_config.h via ./configure ..."
     # --without-openssl / --without-sctp：macOS runner 的 OpenSSL 头不在
@@ -235,6 +238,9 @@ elif [ "$PLATFORM" = "windows" ]; then
   SHARED_PREFIX=""
   SHARED_EXT="dll"
   EXTRA_LIBS="-lws2_32 -lwsock32 -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic -lm"
+  # mingw-w64 不提供 sys/socket.h（Windows 的 socket API 在 winsock2.h），
+  # 用仓库自带的 shims/sys/socket.h 垫片（内容即 winsock2.h + ws2tcpip.h）
+  INCLUDES="-I$SRC/shims"
 else
   echo "unsupported platform: $PLATFORM" >&2
   exit 1
@@ -252,7 +258,7 @@ echo "iperf sources: $(echo "$IPERF_CS" | wc -l) files"
 (
   cd "$SRC"
   $CC $ARCH_FLAG $SHARED_FLAG -O2 -std=gnu11 \
-    -I"$IPERF_SRC/src" \
+    -I"$IPERF_SRC/src" $INCLUDES \
     -o "$SHARED_OUT" \
     chuaiperf.c \
     $IPERF_CS \
