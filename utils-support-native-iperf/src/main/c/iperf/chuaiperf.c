@@ -56,8 +56,8 @@ int chua_iperf_run(const char *host, int port, int direction, int seconds,
     iperf_set_test_duration(test, seconds);
 
     if (iperf_run_client(test) != 0) {
-        const char *err = (test->err != NULL) ? test->err : "iperf client failed";
-        snprintf(out, outLen, "ERR=%s", err);
+        /* 3.16 无 test->err 成员，用全局 i_errno + iperf_strerror */
+        snprintf(out, outLen, "ERR=%s", iperf_strerror(i_errno));
         iperf_free_test(test);
         return -3;
     }
