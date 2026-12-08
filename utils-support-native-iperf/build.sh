@@ -203,6 +203,17 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
     # Windows socket 写错误走 WSAECONNRESET 而非信号，该调用惰性无害。
     printf '\n#define SIGPIPE 13\n' \
       >> "$IPERF_SRC/src/iperf_config.h" || { echo "append SIGPIPE failed" >&2; exit 1; }
+    # SIGHUP 在 Windows 不存在（iperf_util.c daemon fallback 用）；
+    # 随 HAVE_DAEMON 一并跳过该分支，宏保留以防别处引用
+    printf '\n#define SIGHUP 1\n' \
+      >> "$IPERF_SRC/src/iperf_config.h" || { echo "append SIGHUP failed" >&2; exit 1; }
+    # 定义 HAVE_DAEMON 跳过 iperf_util.c 的 fork/setsid fallback
+    # 实现（Windows 无 fork），daemon() 本身给 no-op stub：桥接只跑
+    # 客户端角色，守护进程化路径不会执行。
+    printf '\n#define HAVE_DAEMON 1\n' \
+      >> "$IPERF_SRC/src/iperf_config.h" || { echo "append HAVE_DAEMON failed" >&2; exit 1; }
+    printf '\n#ifdef _WIN32\nstatic inline int chua_daemon(int a, int b) { (void) a; (void) b; return 0; }\n#define daemon(a, b) chua_daemon(a, b)\n#endif\n' \
+      >> "$IPERF_SRC/src/iperf_config.h" || { echo "append daemon stub failed" >&2; exit 1; }
     echo "iperf_config.h + version.h generated (template)"
   else
     echo "generating iperf_config.h via ./configure ..."
