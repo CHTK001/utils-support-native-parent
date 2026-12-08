@@ -162,20 +162,38 @@ fi
 # ./configure 生成：windows 交叉编译时带 --host 走 mingw 探测。
 # ------------------------------------------------------------
 if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
-  echo "generating iperf_config.h via ./configure ..."
-  # --without-openssl / --without-sctp 两边都要：macOS runner 的 OpenSSL
-  # 头不在默认 include 路径，configure 一旦探测到库就定义 HAVE_SSL，
-  # iperf.h 会无条件 #include <openssl/bio.h> 直接编译失败
   if [ "$PLATFORM" = "windows" ]; then
-    ( cd "$IPERF_SRC" && CC="${CC:-x86_64-w64-mingw32-gcc}" \
-        ./configure --host=x86_64-w64-mingw32 \
-        --without-openssl --without-sctp >"$IPERF_SRC/configure.log" 2>&1 ) \
-      || { echo "configure failed; tail of configure.log:" >&2; \
-           tail -40 "$IPERF_SRC/configure.log" >&2 || true; \
-           cp -f "$IPERF_SRC/configure.log" "$SRC/iperf-configure.log" 2>/dev/null || true; \
-           cp -f "$IPERF_SRC/config.log" "$SRC/iperf-config.log" 2>/dev/null || true; \
-           exit 1; }
+    # Windows 腿不跑 configure：mingw 交叉环境下 autoconf 的编译探测
+    # 实测连续三轮在同一检查点无声死亡（configure.log 连尾部错误都没有），
+    # 改为从模板确定性生成。mingw-w64（UCRT，gcc 12+）具备的宏：
+    #   getline / inttypes / poll / pthread / stdatomic / stdint /
+    #   stdio / stdlib / string / sys-socket / sys-stat / sys-types / unistd
+    # Linux 专属宏（linux/tcp、sctp、sendfile、daemon、clock_gettime 等）
+    # 保持 undef，走 iperf 源码自带的降级分支。
+    echo "generating iperf_config.h from template (mingw, no autoconf) ..."
+    sed -e 's/^#undef HAVE_GETLINE$/#define HAVE_GETLINE 1/' \
+        -e 's/^#undef HAVE_INTTYPES_H$/#define HAVE_INTTYPES_H 1/' \
+        -e 's/^#undef HAVE_POLL_H$/#define HAVE_POLL_H 1/' \
+        -e 's/^#undef HAVE_PTHREAD$/#define HAVE_PTHREAD 1/' \
+        -e 's/^#undef HAVE_STDATOMIC_H$/#define HAVE_STDATOMIC_H 1/' \
+        -e 's/^#undef HAVE_STDINT_H$/#define HAVE_STDINT_H 1/' \
+        -e 's/^#undef HAVE_STDIO_H$/#define HAVE_STDIO_H 1/' \
+        -e 's/^#undef HAVE_STDLIB_H$/#define HAVE_STDLIB_H 1/' \
+        -e 's/^#undef HAVE_STRING_H$/#define HAVE_STRING_H 1/' \
+        -e 's/^#undef HAVE_SYS_SOCKET_H$/#define HAVE_SYS_SOCKET_H 1/' \
+        -e 's/^#undef HAVE_SYS_STAT_H$/#define HAVE_SYS_STAT_H 1/' \
+        -e 's/^#undef HAVE_SYS_TYPES_H$/#define HAVE_SYS_TYPES_H 1/' \
+        -e 's/^#undef HAVE_UNISTD_H$/#define HAVE_UNISTD_H 1/' \
+        "$IPERF_SRC/src/iperf_config.h.in" > "$IPERF_SRC/src/iperf_config.h" \
+      || { echo "sed template failed" >&2; exit 1; }
+    grep -c '^#define HAVE_' "$IPERF_SRC/src/iperf_config.h" \
+      | grep -q '^13$' || { echo "unexpected macro count" >&2; exit 1; }
+    echo "iperf_config.h generated (template)"
   else
+    echo "generating iperf_config.h via ./configure ..."
+    # --without-openssl / --without-sctp：macOS runner 的 OpenSSL 头不在
+    # 默认 include 路径，configure 一旦探测到库就定义 HAVE_SSL，
+    # iperf.h 会无条件 #include <openssl/bio.h> 直接编译失败
     ( cd "$IPERF_SRC" && ./configure \
         --without-openssl --without-sctp >"$IPERF_SRC/configure.log" 2>&1 ) \
       || { echo "configure failed; tail of configure.log:" >&2; \
@@ -183,10 +201,10 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
            cp -f "$IPERF_SRC/configure.log" "$SRC/iperf-configure.log" 2>/dev/null || true; \
            cp -f "$IPERF_SRC/config.log" "$SRC/iperf-config.log" 2>/dev/null || true; \
            exit 1; }
+    [ -f "$IPERF_SRC/src/iperf_config.h" ] \
+      || { echo "configure did not produce src/iperf_config.h" >&2; exit 1; }
+    echo "iperf_config.h generated"
   fi
-  [ -f "$IPERF_SRC/src/iperf_config.h" ] \
-    || { echo "configure did not produce src/iperf_config.h" >&2; exit 1; }
-  echo "iperf_config.h generated"
 fi
 
 # ------------------------------------------------------------
