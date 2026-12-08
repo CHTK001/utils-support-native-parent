@@ -195,6 +195,10 @@ if [ ! -f "$IPERF_SRC/src/iperf_config.h" ]; then
     # （iperf_locale.c:250 无条件使用）
     printf '\n#define PACKAGE_STRING "iperf 3.16"\n' \
       >> "$IPERF_SRC/src/iperf_config.h" || { echo "append PACKAGE_STRING failed" >&2; exit 1; }
+    # uint 是 BSD 类型（sys/types.h 提供），mingw 没有；iperf.h:388-390
+    # 无条件使用。mingw 不会与之冲突，CI 会验证。
+    printf '\ntypedef unsigned int uint;\n' \
+      >> "$IPERF_SRC/src/iperf_config.h" || { echo "append uint typedef failed" >&2; exit 1; }
     echo "iperf_config.h + version.h generated (template)"
   else
     echo "generating iperf_config.h via ./configure ..."
