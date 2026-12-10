@@ -74,6 +74,14 @@ public final class IperfBridge {
     public static final int OUTPUT_BUFFER_SIZE = 512;
 
     /**
+     * native 调用的串行锁（iperf 内部有全局状态，同一进程内必须串行）。
+     *
+     * <p>用 {@code tryLock} 而不是 {@code synchronized}：调用方可以带超时等待，
+     * 避免上一次卡死的调用把后续请求永久堵住。</p>
+     */
+    public static final java.util.concurrent.locks.ReentrantLock LOCK = new java.util.concurrent.locks.ReentrantLock();
+
+    /**
      * 单例（延迟初始化）
      */
     private static volatile Iperf INSTANCE;
@@ -161,7 +169,22 @@ public final class IperfBridge {
      * @return 0 成功；负值失败（原因写入 out）
      */
     public static int run(String host, int port, int direction, int seconds, byte[] out) {
-        return instance().chua_iperf_run(host, port, direction, seconds, out, out.length);
+        return run(host, port, direction, seconds, 10, out);
+    }
+
+    /**
+     * 发起一次测速（C 侧同步阻塞到测速结束），可指定连接超时。
+     *
+     * @param host     服务器地址
+     * @param port     服务器端口
+     * @param direction 0 上行（客户端发送），1 下行（反向接收）
+     * @param seconds  持续秒数
+     * @param timeout  连接/总超时秒数（&lt;=0 取 C 侧默认）
+     * @param out      输出缓冲，长度不小于 {@link #OUTPUT_BUFFER_SIZE}
+     * @return 0 成功；负值失败（原因写入 out）
+     */
+    public static int run(String host, int port, int direction, int seconds, int timeout, byte[] out) {
+        return instance().chua_iperf_run(host, port, direction, seconds, timeout, out, out.length);
     }
 
     /**
@@ -234,10 +257,7 @@ public final class IperfBridge {
                 if (in == null) {
                     throw new IOException("缺少原生库资源 " + RESOURCE_ROOT + name);
                 }
-                // 已存在且大小一致时跳过，避免重复写
-                if (target.isFile() && target.length() == resourceSize(in)) {
-                    continue;
-                }
+                // 原生库升级可能是同尺寸但内容不同，必须每次覆盖，避免加载陈旧 DLL
                 Path tmp = Files.createTempFile(dir.toPath(), name, ".tmp");
                 Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
                 Files.move(tmp, target.toPath(), StandardCopyOption.REPLACE_EXISTING);
@@ -275,20 +295,6 @@ public final class IperfBridge {
     }
 
     /**
-     * 探测资源长度（用可用字节数近似，仅用于跳过重复解包）
-     *
-     * @param in 输入流
-     * @return 可用字节数
-     */
-    private static long resourceSize(InputStream in) {
-        try {
-            return in.available();
-        } catch (IOException e) {
-            return -1;
-        }
-    }
-
-    /**
      * 异常描述
      *
      * @param e 异常
@@ -322,10 +328,12 @@ public final class IperfBridge {
          * @param port     服务器端口
          * @param direction 0 上行，1 下行
          * @param seconds  持续秒数
+         * @param timeout  连接/总超时秒数（&lt;=0 取 C 侧默认 10s）
          * @param out      输出缓冲
          * @param outLen   缓冲长度
          * @return 0 成功，负值失败
          */
-        int chua_iperf_run(String host, int port, int direction, int seconds, byte[] out, int outLen);
+        int chua_iperf_run(String host, int port, int direction, int seconds, int timeout,
+                           byte[] out, int outLen);
     }
 }

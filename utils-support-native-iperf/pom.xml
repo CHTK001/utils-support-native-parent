@@ -36,6 +36,19 @@
             <artifactId>jna</artifactId>
             <version>${jna.version}</version>
         </dependency>
+        <!-- 单元测试：JUnit（jupiter 与 platform 必须同版本，本地仓成对提供 6.0.3） -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>6.0.3</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.platform</groupId>
+            <artifactId>junit-platform-launcher</artifactId>
+            <version>6.0.3</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
