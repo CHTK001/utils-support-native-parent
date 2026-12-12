@@ -83,7 +83,13 @@ public final class NativeIperfSpi implements SpeedTestProvider {
         int seconds = (int) Math.max(1, request.duration().toSeconds());
         int workers = Math.min(Math.max(1, request.parallelism()), Math.max(1, targets.size()));
         long budgetMillis = (seconds + TIMEOUT_GRACE_SECONDS) * 1000L;
-        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        ExecutorService pool = new java.util.concurrent.ThreadPoolExecutor(
+                workers, workers, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(), r -> {
+            Thread t = new Thread(r, "iperf-speedtest");
+            t.setDaemon(true);
+            return t;
+        });
         try {
             List<Future<SpeedTestResult>> futures = new ArrayList<>(targets.size());
             for (SpeedTestTarget target : targets) {
