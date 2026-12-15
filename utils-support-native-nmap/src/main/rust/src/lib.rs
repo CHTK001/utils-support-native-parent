@@ -17,6 +17,8 @@ pub struct PortScanResult {
     pub port: u16,
     pub state: String,
     pub service: Option<String>,
+    #[serde(rename = "service_protocol")]
+    pub service_protocol: Option<String>,
 }
 
 // ==================== JNI Functions ====================
@@ -196,6 +198,7 @@ pub extern "system" fn Java_com_chua_nmap_support_bridge_RustNmapBridge_detectSe
     let result = serde_json::json!({
         "port": port,
         "service": service,
+        "service_protocol": service,
         "banner": banner,
     })
     .to_string();
@@ -363,6 +366,7 @@ fn scan_tcp_ports_internal(host: &str, ports: &[u16], timeout_ms: u64) -> Vec<Po
                 port,
                 state: state.to_string(),
                 service: get_common_service(port),
+                service_protocol: get_common_service(port),
             });
         }
     }

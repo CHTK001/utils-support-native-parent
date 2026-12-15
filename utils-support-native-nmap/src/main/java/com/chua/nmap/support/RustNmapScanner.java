@@ -2,6 +2,7 @@ package com.chua.nmap.support;
 
 import com.chua.common.support.collection.wrap.Wraps;
 import com.chua.common.support.nativeapi.NmapScanner;
+import com.chua.common.support.nativeapi.PortProtocol;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import com.chua.common.support.spi.annotations.Spi;
@@ -262,11 +263,14 @@ public class RustNmapScanner implements NmapScanner {
         String banner = node.get("banner") == null ? "" : String.valueOf(node.get("banner"));
         String guessed = node.get("service") == null ? "unknown" : String.valueOf(node.get("service"));
         if (banner.isEmpty()) {
-            // Rust 侧 service 只是端口号到常见服务名的映射表，没抓到 banner 就不算识别出来
+            // Rust 侧 service 只是端口号到常见服务名的映射表，没抓到 banner 就不算识别出来；
+            // 应用层协议只按端口惯例推断，不提升为实测结论，与 name=unknown 区分对待。
             serviceInfo.setName("unknown");
+            serviceInfo.setServiceProtocol(PortProtocol.fromWireName(guessed));
             serviceInfo.setExtraInfo("未取得 banner，端口 " + port + " 的常见服务映射为 " + guessed);
         } else {
             serviceInfo.setName(guessed);
+            serviceInfo.setServiceProtocol(PortProtocol.fromWireName(guessed));
             serviceInfo.setExtraInfo(banner);
         }
         return serviceInfo;
@@ -363,7 +367,8 @@ public class RustNmapScanner implements NmapScanner {
         PortInfo portInfo = new PortInfo();
         portInfo.setPort(port);
         portInfo.setProtocol(protocol);
-        portInfo.setServiceName("unknown");
+        portInfo.setServiceProtocol(PortProtocol.forPort(port));
+        portInfo.setServiceName(PortProtocol.forPort(port).wireName());
 
         switch (stateCode) {
             case 0 -> portInfo.setState(PortState.OPEN);
@@ -404,6 +409,12 @@ public class RustNmapScanner implements NmapScanner {
             portInfo.setState(state == null ? PortState.UNKNOWN : parsePortState(state.toString()));
             Object service = item.get("service");
             portInfo.setServiceName(service == null ? "unknown" : service.toString());
+            Object serviceProtocol = item.get("service_protocol");
+            if (serviceProtocol != null) {
+                portInfo.setServiceProtocol(PortProtocol.fromWireName(String.valueOf(serviceProtocol)));
+            } else if (service != null) {
+                portInfo.setServiceProtocol(PortProtocol.fromWireName(service.toString()));
+            }
             portInfos.add(portInfo);
         }
         return portInfos;

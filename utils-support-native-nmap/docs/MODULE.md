@@ -28,7 +28,7 @@
 
 ## 5. 任务：进行中
 
-- 暂无
+- ~~nmap 端口对应协议（Rust PortScanResult/detectService 透出 service_protocol，Java 两条扫描路径补齐 serviceProtocol）~~（2026-12-15，证据：native-nmap compile EXIT=0（先增量安装 common-starter jar 到本地仓）；common 门户测试 NmapPortProtocolTest 5/5；编码 BOM=0/NOT_UTF8=0/REPLACEMENT_CHAR=0；原生四平台产物需 CI 重编后才带新字段，当前源码已透出、旧产物 Java 侧回落端口推断）
 
 ## 6. 任务：未完成
 
