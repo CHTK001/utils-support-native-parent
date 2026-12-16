@@ -413,8 +413,15 @@ fn expand_cidr(cidr: &str) -> Vec<String> {
         if parts.len() == 2 {
             if let (Some(base_ip), Ok(prefix)) = (parse_ip(parts[0]), parts[1].parse::<u8>()) {
                 let base = ip_to_u32(&base_ip);
-                let count = (1u32 << (32 - prefix)).min(256);
-                for i in 1..count.saturating_sub(1) { hosts.push(u32_to_ip(base + i)); }
+                let count = (1u32 << (32 - prefix.min(32))).min(256);
+                // prefix=32/31 时没有"网络/广播"可排除，必须含基地址本身；
+                // 一般前缀才按排除首末地址口径（与原行为一致，避免 /30 扫到网络地址）。
+                let range = if prefix >= 31 {
+                    0..count
+                } else {
+                    1..count.saturating_sub(1)
+                };
+                for i in range { hosts.push(u32_to_ip(base + i)); }
             }
         }
     } else { hosts.push(cidr.to_string()); }
