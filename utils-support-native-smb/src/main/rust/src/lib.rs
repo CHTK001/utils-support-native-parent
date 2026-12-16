@@ -179,12 +179,10 @@ pub extern "C" fn smb_server_list_shares(handle_ptr: isize) -> *const c_char {
 
     let handle = unsafe { &*(handle_ptr as *const SmbServerHandle) };
 
-    // 当前版本只返回配置的 share_name
-    let mut result = handle.share_name.clone();
-    result.push('\0');
-    result.push('\0');
-
-    match CString::new(result) {
+    // 当前版本只返回配置的 share_name。
+    // 注意：CString::new 拒绝内含 NUL 的字符串（旧实现手动追加 '\0' 后恒返回 null，
+    // 导致 Java 侧 listShares 永远是空数组），结尾终止符由 CString 自己补。
+    match CString::new(handle.share_name.clone()) {
         Ok(cstr) => cstr.into_raw(),
         Err(_) => std::ptr::null(),
     }
