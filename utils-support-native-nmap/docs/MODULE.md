@@ -29,6 +29,7 @@
 ## 5. 任务：进行中
 
 - ~~nmap 端口对应协议（Rust PortScanResult/detectService 透出 service_protocol，Java 两条扫描路径补齐 serviceProtocol）~~（2026-12-15，证据：native-nmap compile EXIT=0（先增量安装 common-starter jar 到本地仓）；common 门户测试 NmapPortProtocolTest 5/5；编码 BOM=0/NOT_UTF8=0/REPLACEMENT_CHAR=0；原生四平台产物需 CI 重编后才带新字段，当前源码已透出、旧产物 Java 侧回落端口推断）
+- ~~nmap 端口协议补丁上线 194 monitor（2026-12-16，证据：活动 `D:\monitor\upgrade-20261202\lib` 的 `utils-support-common-starter-4.0.0.51.jar` 含 `PortProtocol` 与 `NmapScanner$PortInfo/ServiceInfo.get|setServiceProtocol`（javap 核实）；`utils-support-native-nmap-4.0.0.43.jar` 已启用，javap 字节码含 `PortProtocol.forPort`/`fromWireName`/`setServiceProtocol` 调用；194 于 08:21 被本机用户重启后 8082 自动回位，`/ms/server/host` HTTP 200；本地与 194 独立探针均 18/18）~~
 
 ## 6. 任务：未完成
 
