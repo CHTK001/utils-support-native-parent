@@ -22,11 +22,12 @@
 
 | SPI 接口 | 别名 | 实现类 | 所在模块 | 状态 | 依据 |
 | --- | --- | --- | --- | --- | --- |
-| 无 | - | - | utils-support-native-metrics | 不支持 | 扫描依据：META-INF/extensions 索引 0 条、@Spi 命中 1 处（无 @Spi 登记）、ServiceProvider.of 命中 0 处；本模块无 SPI 提供与消费 |
+| com.chua.common.support.nativeapi.MetricsNativeSpi | `native` | com.chua.nativemetrics.support.NativeMetricsSpi | utils-support-native-metrics | 支持（Linux/macOS） | 注册在 `META-INF/services/com.chua.common.support.nativeapi.MetricsNativeSpi`（服务索引，非 extensions 索引）；本机 Windows 无产物故 `available=false`，运行时探针实测 |
 
 ## 4. 任务：已完成
 
 - ~~功能矩阵与 SPI 矩阵扫描填充~~（2026-12-14，证据：源码扫描 SPI 索引/@Spi/端点/依赖，汇总 temp/module-fill-report.txt；gen-module-docs -Verify）
+- ~~矩阵纠错：Windows 平台归属与 SPI 注册方式~~（2026-12-16，证据：`native-matrix.yml` 的 `exclude: metrics/windows-x86_64` 明文「Windows 指标已改由 `utils-support-native-sysinformer` 提供」；本机运行时探针 `available=false`（无 windows 产物）；SPI 实为 `META-INF/services/com.chua.common.support.nativeapi.MetricsNativeSpi` 服务索引，旧 §3「无 SPI」判定有误，已改正）
 
 ## 5. 任务：进行中
 
@@ -41,4 +42,5 @@
 - 关键类/入口：com.chua.nativemetrics.support
 - 当前有效口径：SPI 口径：ServiceProvider + META-INF/extensions 索引 + @Spi，名称规范化大写（全局 §SPI 口径）；直接依赖 1 个内部模块
 - 易踩坑：待人工补充：本次为 2026-12-14 自动源码扫描填充（索引/@Spi/端点/依赖/入口），边界判断与坑位需模块 owner 复核
+- 2026-12-16 补：① **Windows 上本模块按设计不可用**——`native-matrix.yml` 显式排除 `metrics / windows-x86_64`，Win 的系统指标走 `utils-support-native-sysinformer` 的 `system.snapshot` / `disk.io` / `process.list`；见到 `available=false` 不要当缺陷修；② SPI 注册是 `META-INF/services/com.chua.common.support.nativeapi.MetricsNativeSpi`（服务索引），不是 `META-INF/extensions`，按 extensions 目录扫会误判「无 SPI」；③ 消费方在 `utils-support-metrics-starter`（`MetricsNativeLibrary` → `NativeServices.get(MetricsNativeSpi.class)`），缺失时降级空实现并打 warn，不抛异常。
 - 最近一次大任务结论：2026-12-14 批量扫描填充 §1/§2/§3/§7（证据：temp/module-fill-report.txt；ops/gen-module-docs.ps1 -Verify）
