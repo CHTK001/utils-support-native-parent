@@ -14,6 +14,11 @@
     <description>高性能网络端口扫描库，支持 TCP/UDP 扫描、DNS 解析、服务识别。</description>
     <properties>
         <lombok.version>1.18.46</lombok.version>
+        <!-- 本仓库父 POM 默认 skipTests=true；本模块需要执行单元测试，必须显式关闭跳过 -->
+        <maven.test.skip>false</maven.test.skip>
+        <skipTests>false</skipTests>
+        <!-- 本仓库无 spring-boot BOM，JUnit 版本只能在此单点声明（仅 test scope） -->
+        <junit.version>6.1.3</junit.version>
     </properties>
     <dependencies>
         <!-- JNI 绑定类 RustNmapBridge 迁入本模块，需要 NativeLoader / NativeUtils -->
@@ -21,6 +26,19 @@
             <groupId>com.chua</groupId>
             <artifactId>utils-support-common-starter</artifactId>
             <version>${utils.version}</version>
+        </dependency>
+        <!-- 门户测试：JUnit 5 API 与引擎，只在本模块测试期使用 -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-api</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-engine</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
         </dependency>
         <!-- RustNmapScanner 的高层 API 依赖 common-starter（Wraps / @Spi / Jackson 传递依赖） -->
         <dependency>
@@ -57,6 +75,15 @@
                             <version>${lombok.version}</version>
                         </path>
                     </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- 父 POM 默认 skipTests=true，本模块需要执行单元测试，必须显式关闭跳过 -->
+                    <skipTests>false</skipTests>
+                    <forkedProcessExitTimeoutInSeconds>15</forkedProcessExitTimeoutInSeconds>
                 </configuration>
             </plugin>
         </plugins>
