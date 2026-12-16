@@ -1,4 +1,4 @@
-模块：utils-support-native-parent｜仓库：utils-support-native-parent｜路径：utils-support-native-parent｜构建：pom.xml｜最后更新：2026-12-14
+模块：utils-support-native-parent｜仓库：utils-support-native-parent｜路径：utils-support-native-parent｜构建：pom.xml｜最后更新：2026-12-16
 
 ## 1. 模块说明
 
@@ -46,6 +46,7 @@
 ## 4. 任务：已完成
 
 - ~~功能矩阵与 SPI 矩阵扫描填充~~（2026-12-14，证据：源码扫描 SPI 索引/@Spi/端点/依赖，汇总 temp/module-fill-report.txt；gen-module-docs -Verify）
+- ~~补 GraalVM Native 双形态 Maven 契约（native profile）~~（2026-12-16，证据：根 POM 增自足 `native` profile（默认 `chua.native.skip=true`、`native-maven-plugin` 1.1.1、两处 skip 绑定、`-H:+ReportExceptionStackTraces`）；`mvn -o validate -Pnative` BUILD SUCCESS）
 
 ## 5. 任务：进行中
 
@@ -59,5 +60,5 @@
 
 - 关键类/入口：未识别到显式入口类（见 §2 扫描范围）
 - 当前有效口径：SPI 口径：ServiceProvider + META-INF/extensions 索引 + @Spi，名称规范化大写（全局 §SPI 口径）；直接依赖 0 个内部模块
-- 易踩坑：待人工补充：本次为 2026-12-14 自动源码扫描填充（索引/@Spi/端点/依赖/入口），边界判断与坑位需模块 owner 复核
-- 最近一次大任务结论：2026-12-14 批量扫描填充 §1/§2/§3/§7（证据：temp/module-fill-report.txt；ops/gen-module-docs.ps1 -Verify）
+- 易踩坑：本仓库为 native 二进制资产仓库，无 Spring Boot 宿主；`native` profile 默认跳过，只有模块声明 `chua.native.mainClass` 且把 `chua.native.skip` 置 `false` 时才会真正调用 native-image。
+- 最近一次大任务结论：2026-12-16 补 GraalVM 双形态 Maven 契约（native profile），默认构建不变。

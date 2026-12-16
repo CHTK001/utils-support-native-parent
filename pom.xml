@@ -96,6 +96,48 @@
             <url>https://packages.aliyun.com/6a62fa1d287d37b037a68ee8/maven/2676178-snapshot-fwajpk</url>
         </snapshotRepository>
     </distributionManagement>
+
+    <!-- GraalVM Native Image 双形态契约位（2026-12-16）：
+         默认 JVM 构建完全不受影响；-Pnative 时若模块声明 chua.native.mainClass
+         并把 chua.native.skip 置 false，则同轮产出原生二进制，否则自动跳过。 -->
+    <profiles>
+        <profile>
+            <id>native</id>
+            <properties>
+                <native.maven.plugin.version>1.1.1</native.maven.plugin.version>
+                <chua.native.skip>true</chua.native.skip>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.graalvm.buildtools</groupId>
+                        <artifactId>native-maven-plugin</artifactId>
+                        <version>${native.maven.plugin.version}</version>
+                        <configuration>
+                            <skip>${chua.native.skip}</skip>
+                            <mainClass>${chua.native.mainClass}</mainClass>
+                            <imageName>${project.artifactId}</imageName>
+                            <buildArgs>
+                                <buildArg>-H:+ReportExceptionStackTraces</buildArg>
+                            </buildArgs>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>build-native</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>compile-no-fork</goal>
+                                </goals>
+                                <configuration>
+                                    <skip>${chua.native.skip}</skip>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>
 
 
