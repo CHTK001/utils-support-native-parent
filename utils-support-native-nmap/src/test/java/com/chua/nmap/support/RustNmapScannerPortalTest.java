@@ -11,7 +11,6 @@ import java.net.ServerSocket;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -76,14 +75,18 @@ class RustNmapScannerPortalTest {
     }
 
     @Test
-    void closedPortIsNotReportedAsOpen() throws Exception {
+    void closedPortIsNotCountedAsOpen() throws Exception {
         int port;
         try (ServerSocket server = new ServerSocket(0)) {
             port = server.getLocalPort();
         }
         NmapScanner.ScanResult result = SCANNER.scanTcpPorts(HOST, new int[]{port});
-        assertEquals(0, result.getOpenPorts(), "已释放端口不得被报为开放");
-        assertTrue(result.getPorts().isEmpty(), "关闭端口不应出现在结果里: " + result.getPorts());
+        // 该实现逐个端口返回记录（含 CLOSED），但开放计数必须是 0，且状态不得写成 OPEN
+        assertEquals(0, result.getOpenPorts(), "已释放端口不得被记为开放");
+        assertEquals(1, result.getPorts().size(), "逐端口扫描应返回该端口一条记录");
+        NmapScanner.PortInfo info = result.getPorts().get(0);
+        assertEquals(port, info.getPort());
+        assertEquals(NmapScanner.PortState.CLOSED, info.getState(), "已释放端口状态必须是 CLOSED");
     }
 
     @Test

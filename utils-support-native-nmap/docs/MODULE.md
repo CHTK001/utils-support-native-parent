@@ -30,6 +30,7 @@
 
 - ~~nmap 端口对应协议（Rust PortScanResult/detectService 透出 service_protocol，Java 两条扫描路径补齐 serviceProtocol）~~（2026-12-15，证据：native-nmap compile EXIT=0（先增量安装 common-starter jar 到本地仓）；common 门户测试 NmapPortProtocolTest 5/5；编码 BOM=0/NOT_UTF8=0/REPLACEMENT_CHAR=0；原生四平台产物需 CI 重编后才带新字段，当前源码已透出、旧产物 Java 侧回落端口推断）
 - ~~nmap 端口协议补丁上线 194 monitor（2026-12-16，证据：活动 `D:\monitor\upgrade-20261202\lib` 的 `utils-support-common-starter-4.0.0.51.jar` 含 `PortProtocol` 与 `NmapScanner$PortInfo/ServiceInfo.get|setServiceProtocol`（javap 核实）；`utils-support-native-nmap-4.0.0.43.jar` 已启用，javap 字节码含 `PortProtocol.forPort`/`fromWireName`/`setServiceProtocol` 调用；194 于 08:21 被本机用户重启后 8082 自动回位，`/ms/server/host` HTTP 200；本地与 194 独立探针均 18/18）~~
+- ~~nmap 门户 JUnit：契约层 NmapPortProtocolTest 10 例 + 本模块 RustNmapScannerPortalTest 3 例~~（2026-12-16，证据：common `mvn -o test -Dtest=NmapPortProtocolTest` → 10 run / 0 fail / 0 error / 0 skipped，与 @Test 10 一致；本模块 `mvn -o -f utils-support-native-nmap/pom.xml test` → 3 run / 0 fail / 0 error / 0 skipped，与 @Test 3 一致（原生已加载，真实回环扫描 + detectService 对 445/443/3306/6379/8080 协议对齐）；本模块 POM 新增 `junit-jupiter-api`/`junit-jupiter-engine` 6.1.3（test scope，本仓无 BOM 故单点声明）与 `maven-surefire-plugin` 3.2.5，并显式覆盖 native-parent 的 `maven.test.skip/skipTests=true`；实测修正一处理解错误：`scanTcpPorts` 逐端口返回记录（含 `CLOSED`），开放数只看 `getOpenPorts()`）~~
 
 ## 6. 任务：未完成
 
