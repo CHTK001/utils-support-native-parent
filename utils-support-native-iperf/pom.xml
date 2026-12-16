@@ -21,6 +21,9 @@
     <properties>
         <jna.version>5.19.1</jna.version>
         <lombok.version>1.18.48</lombok.version>
+        <!-- 本仓库父 POM 默认 skipTests=true；本模块有门户测试，必须显式关闭跳过 -->
+        <maven.test.skip>false</maven.test.skip>
+        <skipTests>false</skipTests>
     </properties>
 
     <dependencies>
