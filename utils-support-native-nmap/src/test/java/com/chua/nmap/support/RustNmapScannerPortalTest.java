@@ -11,6 +11,7 @@ import java.net.ServerSocket;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -97,6 +98,71 @@ class RustNmapScannerPortalTest {
         assertProtocol(3306, PortProtocol.MYSQL);
         assertProtocol(6379, PortProtocol.REDIS);
         assertProtocol(8080, PortProtocol.HTTP_PROXY);
+    }
+
+    @Test
+    void asyncScanReturnsSameConclusionAsSync() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            int port = server.getLocalPort();
+            NmapScanner.ScanResult result = SCANNER.scanTcpPortsAsync(HOST, new int[]{port})
+                    .get(30, java.util.concurrent.TimeUnit.SECONDS);
+
+            assertEquals(1, result.getOpenPorts(), "异步扫描开放计数必须与同步口径一致");
+            assertEquals(1, result.getPorts().size(), "异步扫描应返回该端口一条记录");
+            NmapScanner.PortInfo info = result.getPorts().get(0);
+            assertEquals(port, info.getPort());
+            assertEquals("TCP", info.getProtocol());
+            assertEquals(NmapScanner.PortState.OPEN, info.getState(), "异步扫描状态必须是 OPEN");
+        }
+    }
+
+    @Test
+    void progressScanReportsMonotonicProgressAndFinalCounts() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            int openPort = server.getLocalPort();
+            int closedPort;
+            try (ServerSocket tmp = new ServerSocket(0)) {
+                closedPort = tmp.getLocalPort();
+            }
+
+            java.util.List<NmapScanner.ScanProgress> seen = new java.util.ArrayList<>();
+            NmapScanner.ScanResult result = SCANNER
+                    .scanWithProgress(HOST, new int[]{openPort, closedPort}, seen::add)
+                    .get(30, java.util.concurrent.TimeUnit.SECONDS);
+
+            assertEquals(2, seen.size(), "进度回调次数必须等于端口数（逐个回调）");
+            assertEquals(1, seen.get(0).getScannedPorts());
+            assertEquals(2, seen.get(1).getScannedPorts(), "进度扫描数必须单调递增");
+            assertEquals(1, result.getOpenPorts(), "带进度扫描的开放计数必须同样只算 OPEN");
+            assertEquals(2, result.getTotalPorts());
+        }
+    }
+
+    @Test
+    void subnetScanFindsLoopbackHost() throws Exception {
+        java.util.List<NmapScanner.HostInfo> alive = SCANNER.scanSubnetAsync("127.0.0.1/32")
+                .get(60, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(1, alive.size(), "127.0.0.1/32 应精确命中本机一台: " + alive);
+        assertEquals(HOST, alive.get(0).getIp());
+        assertTrue(alive.get(0).isAlive(), "扫到的主机必须标记为存活");
+    }
+
+    @Test
+    void udpScanIsExplicitlyUnsupported() {
+        UnsupportedOperationException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                UnsupportedOperationException.class,
+                () -> SCANNER.scanUdpPorts(HOST, new int[]{53}),
+                "UDP 扫描未实现时必须显式拒绝，不得以空结果冒充完成");
+        assertTrue(ex.getMessage().contains("UDP"), "拒绝文案必须点名 UDP: " + ex.getMessage());
+    }
+
+    @Test
+    void osDetectionIsExplicitlyUnsupported() {
+        UnsupportedOperationException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                UnsupportedOperationException.class,
+                () -> SCANNER.detectOs(HOST),
+                "OS 识别未实现时必须显式拒绝，不得输出 unknown 冒充结论");
+        assertTrue(ex.getMessage().contains("OS"), "拒绝文案必须点名 OS: " + ex.getMessage());
     }
 
     private void assertProtocol(int port, PortProtocol expected) {

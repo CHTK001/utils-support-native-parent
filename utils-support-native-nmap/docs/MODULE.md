@@ -41,4 +41,5 @@
 - 关键类/入口：com.chua.nmap.support、com.chua.nmap.support.bridge
 - 当前有效口径：SPI 口径：ServiceProvider + META-INF/extensions 索引 + @Spi，名称规范化大写（全局 §SPI 口径）；直接依赖 1 个内部模块
 - 易踩坑：待人工补充：本次为 2026-12-14 自动源码扫描填充（索引/@Spi/端点/依赖/入口），边界判断与坑位需模块 owner 复核
+- 2026-12-16 补：`scanTcpPorts` 逐端口返回记录（含 `CLOSED`），「是否开放」只看 `ScanResult.getOpenPorts()`/`PortInfo.getState()`，不能用 `getPorts().isEmpty()` 判关闭（门户测试实测修正）；本模块 POM 需自行覆盖 native-parent 的 `maven.test.skip/skipTests=true` 才能跑 JUnit（已加 junit-jupiter-api/engine 6.1.3 test + surefire 3.2.5）；本地仓 `junit-platform-launcher` 的 `_remote.repositories` 指向不掉线仓库时，离线 surefire 会报 `present but unavailable`，删该元数据文件即可。
 - 最近一次大任务结论：2026-12-14 批量扫描填充 §1/§2/§3/§7（证据：temp/module-fill-report.txt；ops/gen-module-docs.ps1 -Verify）
