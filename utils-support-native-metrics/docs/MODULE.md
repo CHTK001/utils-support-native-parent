@@ -13,7 +13,10 @@
 
 | 功能 | 状态 | 依据 |
 | --- | --- | --- |
-| 公开 API 包 com.chua.nativemetrics.support | 支持 | 源码包 com.chua.nativemetrics.support（2 个 Java 文件）；无端点、无 SPI 索引 |
+| 公开 API 包 com.chua.nativemetrics.support | 支持 | 源码包 com.chua.nativemetrics.support（2 个 Java 文件）；无端点 |
+| Linux / macOS 平台指标采样（`metrics_native`） | 支持 | `src/main/resources/native/{linux-x86_64,darwin-x86_64,darwin-aarch64}/libmetrics_native.{so,dylib}` 已入库；本机为 Windows，未在该两平台实测 |
+| **Windows 平台指标采样** | **不支持** | `src/main/resources/native/` 无 `windows-*` 目录；`native-matrix.yml` 有 `exclude: metrics / windows-x86_64` 并注明「Windows 指标已改由 `utils-support-native-sysinformer` 提供，metrics 不再产出 Windows 制品」；本机实测 `available=false` |
+| Windows 指标（改由 sysinformer 承接） | 支持（在 sysinformer 内） | `SysInformerSpi.call("system.snapshot"/"disk.io"/"process.list", ...)`，见 `utils-support-native-sysinformer` |
 
 ## 3. SPI 支持矩阵
 
