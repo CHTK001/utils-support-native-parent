@@ -17,7 +17,6 @@
 | 聚合子模块 utils-support-native-sqlite | 支持 | 构建清单 modules/workspaces：utils-support-native-sqlite |
 | 聚合子模块 utils-support-native-datarecovery | 支持 | 构建清单 modules/workspaces：utils-support-native-datarecovery |
 | 聚合子模块 utils-support-native-video-processor | 支持 | 构建清单 modules/workspaces：utils-support-native-video-processor |
-| 聚合子模块 utils-support-native-metrics | 支持 | 构建清单 modules/workspaces：utils-support-native-metrics |
 | 聚合子模块 utils-support-native-filesearch | 支持 | 构建清单 modules/workspaces：utils-support-native-filesearch |
 | 聚合子模块 utils-support-native-filesearch-java8 | 支持 | 构建清单 modules/workspaces：utils-support-native-filesearch-java8 |
 | 聚合子模块 utils-support-native-filestorage | 支持 | 构建清单 modules/workspaces：utils-support-native-filestorage |

@@ -23,7 +23,6 @@
         <module>utils-support-native-sqlite</module>
         <module>utils-support-native-datarecovery</module>
         <module>utils-support-native-video-processor</module>
-        <module>utils-support-native-metrics</module>
     <module>utils-support-native-filesearch</module>
     <module>utils-support-native-filesearch-java8</module>
     <module>utils-support-native-filestorage</module>
