@@ -27,6 +27,9 @@ import java.util.Map;
  * 不可用（Windows/macOS 或缺少 CAP_NET_RAW）、无可用网卡、一个应答都没收到时，
  * 一律返回空列表表示「无法判断」，调用方据此保留原候选集继续走 TCP 探活。</p>
  *
+ * <p>「同网段」以**本机网卡自己的前缀**判定，不用调用方传的网段：容器/虚拟网卡常见
+ * `/16` 上跑 `/24` 的请求，按请求掩码算会把真实同段地址判成不同段，一个候选都进不来。</p>
+ *
  * @author CH
  * @since 4.0.0.51
  */
@@ -225,10 +228,10 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
                     }
                     byte[] localBytes = local.getAddress();
                     int prefix = address.getNetworkPrefixLength();
-                    String cidr = cidr(localBytes, prefix);
-                    // 有显式网段时严格按它判同域；否则用该网卡的网段
-                    String scope = request.localSubnet() == null || request.localSubnet().isBlank()
-                            ? cidr : request.localSubnet();
+                    // 同域判定一律用「本网卡自己的网段」：请求里传的 localSubnet 可能比
+                    // 网卡真实前缀更窄（容器常见 /16 网卡配 /24 请求），用它做掩码会把
+                    // 真实同段地址判成不同段，最终一个候选都进不来。
+                    String scope = cidr(localBytes, prefix);
                     InterfaceBinding binding = new InterfaceBinding(device, localBytes, scope);
                     for (String host : request.hosts()) {
                         if (binding.contains(host)) {
@@ -321,7 +324,9 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
                 if (prefix < 0 || prefix > 32) {
                     return -1L;
                 }
-                return prefix == 0 ? 0L : (~0L << (32 - prefix));
+                // 必须限定在 32 位内：不截断时 ~0L << (32-prefix) 会带出高 32 位，
+                // 与只有 32 位有效位的地址相与永远不等（实测所有同段地址都判为 false）。
+                return prefix == 0 ? 0L : (0xFFFFFFFFL & (~0L << (32 - prefix)));
             } catch (NumberFormatException e) {
                 return -1L;
             }

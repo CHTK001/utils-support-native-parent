@@ -1,4 +1,4 @@
-模块：utils-support-native-parent｜仓库：utils-support-native-parent｜路径：utils-support-native-parent｜构建：pom.xml｜最后更新：2026-12-16
+模块：utils-support-native-parent｜仓库：utils-support-native-parent｜路径：utils-support-native-parent｜构建：pom.xml｜最后更新：2026-12-21
 
 ## 1. 模块说明
 
@@ -35,6 +35,7 @@
 | 聚合子模块 utils-support-native-papersharp | 支持 | 构建清单 modules/workspaces：utils-support-native-papersharp |
 | 聚合子模块 utils-support-native-anydoc | 支持 | 构建清单 modules/workspaces：utils-support-native-anydoc |
 | 聚合子模块 utils-support-native-iperf | 支持 | 构建清单 modules/workspaces：utils-support-native-iperf |
+| 聚合子模块 utils-support-native-link | 支持 | 构建清单 modules/workspaces：utils-support-native-link（链路层通用对象 + Linux AF_PACKET 原始帧 LinkSocket，Rust JNI）；Java 门户测试 8/8 |
 
 ## 3. SPI 支持矩阵
 
@@ -46,6 +47,7 @@
 
 - ~~功能矩阵与 SPI 矩阵扫描填充~~（2026-12-14，证据：源码扫描 SPI 索引/@Spi/端点/依赖，汇总 temp/module-fill-report.txt；gen-module-docs -Verify）
 - ~~补 GraalVM Native 双形态 Maven 契约（native profile）~~（2026-12-16，证据：根 POM 增自足 `native` profile（默认 `chua.native.skip=true`、`native-maven-plugin` 1.1.1、两处 skip 绑定、`-H:+ReportExceptionStackTraces`）；`mvn -o validate -Pnative` BUILD SUCCESS）
+- ~~链路层通用对象与 socket 风格底层（utils-support-native-link）~~（2026-12-21，证据：`mvn -o test -Dmaven.test.skip=false -DskipTests=false` Tests run 8 / Failures 0 / Errors 0 / Skipped 0；`cargo build --release --offline`（Windows stub）EXIT=0；`cargo check --target x86_64-unknown-linux-gnu --offline` EXIT=0；容器内 Linux `cargo build --release` 产出 `librust_link.so` 291280B 入库，仓库内 `native/linux-x86_64/librust_link.so`；容器 root/CAP_NET_RAW 回环探针 `LIVE_LINK_OK` / `PROBE_EXIT=0`（自定义 EtherType、802.1Q VLAN=100 还原、超时、混杂模式、关闭拒绝）；BOM=0 / UTF-8 通过 / U+FFFD=0）
 
 ## 5. 任务：进行中
 
@@ -60,4 +62,4 @@
 - 关键类/入口：未识别到显式入口类（见 §2 扫描范围）
 - 当前有效口径：SPI 口径：ServiceProvider + META-INF/extensions 索引 + @Spi，名称规范化大写（全局 §SPI 口径）；直接依赖 0 个内部模块
 - 易踩坑：本仓库为 native 二进制资产仓库，无 Spring Boot 宿主；`native` profile 默认跳过，只有模块声明 `chua.native.mainClass` 且把 `chua.native.skip` 置 `false` 时才会真正调用 native-image。
-- 最近一次大任务结论：2026-12-16 补 GraalVM 双形态 Maven 契约（native profile），默认构建不变。
+- 最近一次大任务结论：2026-12-16 补 GraalVM 双形态 Maven 契约（native profile），默认构建不变；2026-12-21 新增 `utils-support-native-link`（链路层对象 `LinkAddress`/`LinkVlanTag`/`LinkFrame`/`LinkDevice`/`LinkSocketOptions` + `LinkSocket`；Rust crate `rust_link` 在 Linux 上走 `AF_PACKET` 原始帧 socket，接收启用 `PACKET_AUXDATA` 还原 802.1Q/802.1ad 标签；其他平台明确 `isSupported=false` → Java 抛 IOException；JNI 句柄高 32 位 ifindex + 低 32 位 fd，无跨边界堆状态；模块 Java 测试 8/8；容器 `mvn-build` 构建 `librust_link.so` 291280B 已入库，root/CAP_NET_RAW 回环验证 `LIVE_LINK_OK`）

@@ -2,10 +2,13 @@
   "resources": {
     "includes": [
       {
-        "pattern": "native/.*"
+        "pattern": "META-INF/services/.*"
       },
       {
-        "pattern": "META-INF/services/.*"
+        "pattern": "META-INF/extensions/.*"
+      },
+      {
+        "pattern": "native/.*"
       }
     ]
   }

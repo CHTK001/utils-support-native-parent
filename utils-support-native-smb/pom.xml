@@ -10,18 +10,27 @@
     </parent>
     <artifactId>utils-support-native-smb</artifactId>
     <packaging>jar</packaging>
-    <description>SMB 服务端 Rust native 库（SMB2/3 协议，基于 smb-server crate），预编译 cdylib</description>
+    <description>SMB 能力（SMB2/3）：Rust 服务端 native 库（smb-server crate）+ 纯 Java 客户端 SmbClient + FileStorage SPI</description>
 
     <properties>
         <lombok.version>1.18.46</lombok.version>
+        <!-- smb-jna（纯 Java SMB 客户端）：原先由 utils-support-smb-starter 声明，模块合并后归本模块 -->
+        <smb.jna.version>0.14.0</smb.jna.version>
     </properties>
 
     <dependencies>
-        <!-- FFM 绑定类 RustSmbServerBridge 迁入本模块，需要 NativeLoader / NativeUtils -->
+        <!-- FFM 绑定类 RustSmbServerBridge 需要 NativeLoader / NativeUtils；
+             同时 SmbServer/SmbClient/SmbFileStorage 依赖 AbstractServer、Client、FileStorage SPI -->
         <dependency>
             <groupId>com.chua</groupId>
             <artifactId>utils-support-common-starter</artifactId>
             <version>${utils.version}</version>
+        </dependency>
+        <!-- 纯 Java SMB 客户端实现（SmbClient / SmbFileStorage） -->
+        <dependency>
+            <groupId>com.hierynomus</groupId>
+            <artifactId>smbj</artifactId>
+            <version>${smb.jna.version}</version>
         </dependency>
         <dependency>
             <groupId>org.projectlombok</groupId>
