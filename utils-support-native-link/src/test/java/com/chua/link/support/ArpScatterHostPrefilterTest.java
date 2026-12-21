@@ -88,6 +88,50 @@ class ArpScatterHostPrefilterTest {
     }
 
     /**
+     * 本机地址必须始终被视为存在。
+     *
+     * <p>邻居表与 ARP 应答都不会记录自身；真实缺陷就是预过滤把本机剔除
+     * （Windows 实测 MISSED=192.168.50.101）。这里断言 filter 的结果里
+     * 只要候选含本机、且预过滤生效，本机就必须在保留集中。</p>
+     */
+    @Test
+    void localAddressIsNeverFilteredOut() {
+        ScatterHostPrefilter filter = ServiceProvider.of(ScatterHostPrefilter.class).getExtension("arp");
+        assertNotNull(filter);
+        List<String> locals = new java.util.ArrayList<>();
+        try {
+            for (java.net.NetworkInterface nic
+                    : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+                for (java.net.InterfaceAddress address : nic.getInterfaceAddresses()) {
+                    if (address.getAddress() instanceof java.net.Inet4Address) {
+                        locals.add(address.getAddress().getHostAddress());
+                    }
+                }
+            }
+        } catch (Exception e) {
+            return;
+        }
+        if (locals.isEmpty()) {
+            return;
+        }
+        // 用本机所在 /24 作为候选，确保预过滤会真的生效
+        String local = locals.get(0);
+        String[] octets = local.split("\\.");
+        String subnetBase = octets[0] + "." + octets[1] + "." + octets[2];
+        List<String> hosts = new java.util.ArrayList<>();
+        for (int i = 1; i <= 254; i++) {
+            hosts.add(subnetBase + "." + i);
+        }
+        List<String> kept = filter.filter(
+                new ScatterPrefilterRequest(hosts, 22, subnetBase + ".0/24", 300));
+        if (kept.isEmpty()) {
+            // 平台不支持预过滤：fail-open，不做断言
+            return;
+        }
+        assertTrue(kept.contains(local), "预过滤不能把本机地址剔除，本机=" + local);
+    }
+
+    /**
      * 跨网段候选原样保留。链路层不可用时整体 fail-open，同样满足「不丢弃真实对端」。
      */
     @Test

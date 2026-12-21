@@ -3,13 +3,18 @@
 //! * Linux: `AF_PACKET` + `SOCK_RAW` bound to one interface. Exposes a socket-like
 //!   handle (`open` / `send` / `receive` / `setPromiscuous` / `close`) for complete
 //!   Ethernet II (with optional 802.1Q/802.1ad VLAN tags) frames.
-//! * Windows / macOS: reported unsupported. Raw L2 frame I/O needs Npcap/BPF plus
-//!   elevation; honest "unsupported" beats silently faking a socket. The Java
-//!   object model (`LinkFrame`, `LinkAddress`, ...) still works everywhere.
+//! * Windows: raw L2 frame I/O is still unsupported (it would need Npcap plus
+//!   elevation), but the **neighbor table** path is implemented via the built-in
+//!   `GetIpNetTable` API — see `neighbor.rs`. That is what scatter's ARP
+//!   prefilter needs on Windows.
+//! * macOS: not implemented for either path; reported honestly as unsupported.
+//!   The Java object model (`LinkFrame`, `LinkAddress`, ...) still works everywhere.
 //!
 //! Handle encoding (jlong): high 32 bits = interface index, low 32 bits = socket fd.
 //! No heap state is kept across the JNI boundary, so a concurrent `close` can only
 //! produce EBADF on another thread, never a use-after-free.
+
+mod neighbor;
 
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};

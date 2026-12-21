@@ -1,8 +1,10 @@
 package com.chua.link.support;
 
+import com.chua.common.support.lang.json.Json;
 import com.chua.common.support.scatter.prefilter.ScatterHostPrefilter;
 import com.chua.common.support.scatter.prefilter.ScatterPrefilterRequest;
 import com.chua.common.support.spi.annotations.Spi;
+import com.chua.link.support.bridge.RustLinkBridge;
 
 import java.io.IOException;
 import java.net.Inet4Address;
@@ -57,7 +59,22 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
 
     @Override
     public boolean available() {
-        return LinkSocket.isAvailable();
+        // 邻居表路径在 Linux 与 Windows 都可用（AF_PACKET 仅 Linux，
+        // 但预过滤只依赖邻居表，所以不能用 LinkSocket.isAvailable() 判断）
+        return safeNeighborSupported();
+    }
+
+    /**
+     * 平台邻居表能力（原生库异常时按不可用处理）。
+     *
+     * @return true 表示可用
+     */
+    private static boolean safeNeighborSupported() {
+        try {
+            return RustLinkBridge.isLoaded() && RustLinkBridge.neighborSupported();
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     @Override
@@ -94,6 +111,10 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
         } catch (IOException | RuntimeException e) {
             return List.of();
         }
+        // 本机地址恒存在：邻居表与 ARP 应答都不会包含自身
+        for (String local : localAddresses()) {
+            answers.putIfAbsent(local, LinkAddress.ZERO);
+        }
         if (answers.isEmpty()) {
             return List.of();
         }
@@ -108,6 +129,31 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
     }
 
     /**
+     * 本机所有 IPv4 地址。
+     *
+     * <p>邻居表与 ARP 应答都不会记录自身，但本机显然「存在」——必须显式计入，
+     * 否则预过滤会把本机剔除（实测 Windows 上正是漏了这一个地址）。</p>
+     *
+     * @return 本机 IPv4 集合
+     */
+    private static List<String> localAddresses() {
+        List<String> locals = new ArrayList<>();
+        try {
+            for (NetworkInterface nic : java.util.Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                for (InterfaceAddress address : nic.getInterfaceAddresses()) {
+                    InetAddress local = address.getAddress();
+                    if (local instanceof Inet4Address) {
+                        locals.add(local.getHostAddress());
+                    }
+                }
+            }
+        } catch (Exception e) {
+            return List.of();
+        }
+        return locals;
+    }
+
+    /**
      * 发送 ARP 请求并收集应答。
      *
      * @param binding    网卡与本地地址
@@ -118,6 +164,29 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
      */
     private Map<String, LinkAddress> resolve(InterfaceBinding binding, List<String> hosts, int timeoutMs)
             throws IOException {
+        // 优先用链路层原始帧（Linux）：能直接收发 ARP，结果最准确。
+        if (binding.device != null && LinkSocket.isAvailable()) {
+            Map<String, LinkAddress> raw = resolveByLinkSocket(binding, hosts, timeoutMs);
+            if (!raw.isEmpty()) {
+                return raw;
+            }
+        }
+        // 回落到邻居表（Linux /proc/net/arp、Windows GetIpNetTable）：
+        // 先 UDP 触发一遍解析，再读表；只保留有真实 MAC 的条目。
+        return resolveByNeighborTable(hosts, timeoutMs);
+    }
+
+    /**
+     * 用链路层原始帧发 ARP request 并收 reply（Linux AF_PACKET）。
+     *
+     * @param binding   网卡与本地地址
+     * @param hosts     候选地址
+     * @param timeoutMs 等待窗口
+     * @return 有应答的地址 → MAC
+     * @throws IOException 打开/收发失败
+     */
+    private Map<String, LinkAddress> resolveByLinkSocket(InterfaceBinding binding, List<String> hosts,
+                                                         int timeoutMs) throws IOException {
         LinkSocketOptions options = new LinkSocketOptions(
                 binding.device.name(), LinkEtherType.ARP, false, Math.min(timeoutMs, 200));
         Map<String, LinkAddress> answers = new LinkedHashMap<>();
@@ -150,6 +219,43 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
                     answers.putIfAbsent(senderIp, frame.source());
                 }
             }
+        }
+        return answers;
+    }
+
+    /**
+     * 用系统邻居表判定存在性（Windows 走 GetIpNetTable，Linux 走 /proc/net/arp）。
+     *
+     * <p>实现会先 UDP 触发一轮 ARP 解析，再一次性读表——触发很便宜（一次 send），
+     * 读表在毫秒级，远快于逐台 TCP connect 等超时。</p>
+     *
+     * @param hosts     候选地址
+     * @param timeoutMs 触发后等待表回填的窗口
+     * @return 有真实 MAC 的地址 → 占位 LinkAddress（本路径不关心 MAC 值）
+     */
+    private Map<String, LinkAddress> resolveByNeighborTable(List<String> hosts, int timeoutMs) {
+        Map<String, LinkAddress> answers = new LinkedHashMap<>();
+        String json;
+        try {
+            json = RustLinkBridge.neighborProbe(Json.toJson(hosts), Math.min(timeoutMs, 500));
+        } catch (Throwable e) {
+            return answers;
+        }
+        if (json == null || json.isEmpty()) {
+            return answers;
+        }
+        try {
+            List<ArpNeighbor> neighbors = Json.fromJsonToList(json, ArpNeighbor.class);
+            if (neighbors == null) {
+                return answers;
+            }
+            for (ArpNeighbor neighbor : neighbors) {
+                if (neighbor != null && neighbor.getIp() != null && hosts.contains(neighbor.getIp())) {
+                    answers.putIfAbsent(neighbor.getIp(), LinkAddress.ZERO);
+                }
+            }
+        } catch (Throwable e) {
+            return new LinkedHashMap<>();
         }
         return answers;
     }
