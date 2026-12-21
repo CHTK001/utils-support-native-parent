@@ -59,9 +59,24 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
 
     @Override
     public boolean available() {
-        // 邻居表路径在 Linux 与 Windows 都可用（AF_PACKET 仅 Linux，
-        // 但预过滤只依赖邻居表，所以不能用 LinkSocket.isAvailable() 判断）
-        return safeNeighborSupported();
+        // 两条能力路径任意一条可用即可：
+        //   - 链路层原始帧（Linux AF_PACKET）：可直接收发 ARP，最准确；
+        //   - 邻居表（Linux /proc/net/arp、Windows GetIpNetTable、macOS sysctl）：平台覆盖更广。
+        // 不能用单一能力判定——旧版原生库缺某个导出时会整体失效。
+        return safeLinkSocket() || safeNeighborSupported();
+    }
+
+    /**
+     * 链路层原始帧能力（仅 Linux；原生库异常时按不可用处理）。
+     *
+     * @return true 表示可用
+     */
+    private static boolean safeLinkSocket() {
+        try {
+            return LinkSocket.isAvailable();
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     /**
@@ -235,6 +250,10 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
      */
     private Map<String, LinkAddress> resolveByNeighborTable(List<String> hosts, int timeoutMs) {
         Map<String, LinkAddress> answers = new LinkedHashMap<>();
+        if (!safeNeighborSupported()) {
+            // 原生库缺该导出（如旧版 .so）或平台不支持：交给调用方走其它路径
+            return answers;
+        }
         String json;
         try {
             json = RustLinkBridge.neighborProbe(Json.toJson(hosts), Math.min(timeoutMs, 500));
