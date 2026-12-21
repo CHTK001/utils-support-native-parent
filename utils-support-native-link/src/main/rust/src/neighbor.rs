@@ -12,11 +12,11 @@ pub extern "system" fn Java_com_chua_link_support_bridge_RustLinkBridge_neighbor
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jni::sys::jboolean {
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         jni::sys::JNI_TRUE
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         jni::sys::JNI_FALSE
     }
@@ -69,7 +69,7 @@ fn probe_neighbors(hosts: &[String], wait_ms: u64) -> Vec<NeighborEntry> {
 ///
 /// 使用 UDP 而不是 TCP：UDP 的 connect + send 不会建立状态机，也不会因为端口关闭
 /// 而等待重传；目的只是产生一次 L2 地址解析请求。
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn trigger(hosts: &[String]) {
     use std::net::UdpSocket;
     let socket = match UdpSocket::bind("0.0.0.0:0") {
@@ -83,9 +83,9 @@ fn trigger(hosts: &[String]) {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn trigger(_hosts: &[String]) {
-    // macOS 未实现
+    // 其它平台未实现
 }
 
 // ==================== Linux：/proc/net/arp ====================
@@ -205,9 +205,124 @@ fn read_neighbors(hosts: &[String]) -> Vec<NeighborEntry> {
     out
 }
 
-// ==================== macOS：未实现 ====================
+// ==================== macOS：sysctl(NET_RT_FLAGS) + rt_msghdr2 ====================
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// macOS 邻居表读取。
+///
+/// 走 `sysctl(CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO)`：
+/// 内核返回一串 `rt_msghdr2` 记录，每条后面跟若干 `sockaddr`。
+/// `RTA_DST` 是目标地址、`RTA_GATEWAY` 是链路层地址（AF_LINK、含 MAC）。
+///
+/// 只认带 AF_LINK 网关记录（真实 MAC）的条目——只表示「路由存在」的记录不算主机。
+#[cfg(target_os = "macos")]
+fn read_neighbors(hosts: &[String]) -> Vec<NeighborEntry> {
+    use std::ffi::c_void;
+
+    extern "C" {
+        fn sysctl(name: *mut i32, namelen: u32, oldp: *mut c_void, oldlenp: *mut usize,
+                  newp: *mut c_void, newlen: usize) -> i32;
+    }
+
+    // <sys/sysctl.h> / <net/route.h>
+    const CTL_NET: i32 = 4;
+    const PF_ROUTE: i32 = 17;
+    const AF_INET: i32 = 2;
+    const NET_RT_FLAGS: i32 = 6;
+    const RTF_LLINFO: i32 = 0x400;
+    const RTA_DST: i32 = 0x1;
+    const RTA_GATEWAY: i32 = 0x2;
+    const AF_LINK: u8 = 18;
+    // rt_msghdr2 固定部分（macOS 64 位）：176 字节
+    const RT_MSGHDR2_LEN: usize = 176;
+    // if_msghdr/sockaddr 对齐到 4 字节
+    const SA_ALIGN: usize = 4;
+
+    let mut mib = [CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO];
+    let mut size: usize = 0;
+    // 先探所需大小
+    let rc = unsafe {
+        sysctl(mib.as_mut_ptr(), mib.len() as u32, std::ptr::null_mut(), &mut size,
+               std::ptr::null_mut(), 0)
+    };
+    if rc != 0 || size == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u8; size];
+    let rc = unsafe {
+        sysctl(mib.as_mut_ptr(), mib.len() as u32, buffer.as_mut_ptr() as *mut c_void,
+               &mut size, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return Vec::new();
+    }
+    buffer.truncate(size);
+
+    let wanted: std::collections::HashSet<&str> = hosts.iter().map(|h| h.as_str()).collect();
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset + RT_MSGHDR2_LEN <= buffer.len() {
+        let msg_len = u16::from_ne_bytes([buffer[offset], buffer[offset + 1]]) as usize;
+        if msg_len < RT_MSGHDR2_LEN || offset + msg_len > buffer.len() {
+            break;
+        }
+        let addrs = i32::from_ne_bytes([
+            buffer[offset + 12],
+            buffer[offset + 13],
+            buffer[offset + 14],
+            buffer[offset + 15],
+        ]);
+        let mut cursor = offset + RT_MSGHDR2_LEN;
+        let end = offset + msg_len;
+        let mut dst_ip: Option<String> = None;
+        let mut gateway_mac: Option<String> = None;
+
+        // sockaddr 按 RTAX 顺序出现（DST=0, GATEWAY=1, ...）
+        let mut index = 0;
+        while cursor + 2 <= end {
+            let sa_len = buffer[cursor] as usize;
+            let sa_family = buffer[cursor + 1];
+            if sa_len < 2 || cursor + sa_len > end {
+                break;
+            }
+            let is_present = (addrs & (1 << index)) != 0;
+            if is_present {
+                if index == 0 && sa_family == AF_INET as u8 && sa_len >= 8 {
+                    // sockaddr_in: len(1) family(1) port(2) addr(4)
+                    let ip = format!("{}.{}.{}.{}", buffer[cursor + 4], buffer[cursor + 5],
+                                     buffer[cursor + 6], buffer[cursor + 7]);
+                    dst_ip = Some(ip);
+                } else if index == 1 && sa_family == AF_LINK && sa_len >= 8 {
+                    // sockaddr_dl: len(1) family(1) index(2) type(1) nlen(1) alen(1) slen(1) data...
+                    let nlen = buffer[cursor + 5] as usize;
+                    let alen = buffer[cursor + 6] as usize;
+                    let mac_start = cursor + 8 + nlen;
+                    if alen >= 6 && mac_start + alen <= end {
+                        let mac = buffer[mac_start..mac_start + alen]
+                            .iter()
+                            .map(|b| format!("{:02x}", b))
+                            .collect::<Vec<_>>()
+                            .join(":");
+                        gateway_mac = Some(mac);
+                    }
+                }
+            }
+            let advance = (sa_len + SA_ALIGN - 1) / SA_ALIGN * SA_ALIGN;
+            cursor += advance;
+            index += 1;
+        }
+        if let (Some(ip), Some(mac)) = (dst_ip, gateway_mac) {
+            if wanted.contains(ip.as_str()) {
+                out.push(NeighborEntry { ip, mac });
+            }
+        }
+        offset += msg_len;
+    }
+    out
+}
+
+// ==================== 其它平台：未实现 ====================
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn read_neighbors(_hosts: &[String]) -> Vec<NeighborEntry> {
     Vec::new()
 }
