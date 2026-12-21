@@ -5,8 +5,9 @@
 //! Java `PerfSnapshotVO` 同名（camelCase）的 JSON，Java 侧直接反序列化即可。
 //!
 //! * Windows → [`crate::perf_platform`]（`perf_windows.rs`）
-//! * Linux   → `perf_linux.rs`（`/proc`、`/sys`，可选 `lsblk`/`smartctl`/`nvidia-smi`）
-//! * macOS   → `perf_macos.rs`（`sysctl`/`vm_stat`/`diskutil`/`ioreg`/… 系统命令）
+//! * Linux   → `perf_linux.rs`（`/proc`、`/sys`、块设备首扇区直读，可选 `smartctl`/`nvidia-smi`）
+//! * macOS   → `perf_macos.rs`（`sysctlbyname` / Mach / IOKit / DiskArbitration / `getfsstat` 直调，
+//!   可选 `powermetrics`（仅 root）/ `smartctl`）
 //!
 //! # 口径
 //! 与 `LinuxPerfScript` / `win-perf-agent.ps1` 一致：**取不到即 `null`，不填 0 冒充**；

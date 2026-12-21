@@ -18,10 +18,6 @@ once_cell = "1.20"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# macOS：解析 diskutil / ioreg 的 plist 输出（`perf.snapshot` 的磁盘与电池读数）。
-[target.'cfg(target_os = "macos")'.dependencies]
-plist = "1.10"
-
 [target.'cfg(windows)'.dependencies]
 # 这里预置的是**超集**：三个平台实现由不同 agent 并行编写，若各自来改 Cargo.toml
 # 必然冲突。故一次性给足，未用到的 feature 不产生开销（Rust 只链接实际用到的）。

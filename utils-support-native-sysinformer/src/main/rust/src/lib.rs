@@ -42,6 +42,10 @@ mod perf_platform;
 #[path = "perf_macos.rs"]
 mod perf_platform;
 
+/// macOS `perf.snapshot` 的 IOKit / DiskArbitration / CoreFoundation 直调层（仅 macOS 目标编译）。
+#[cfg(target_os = "macos")]
+mod perf_macos_iokit;
+
 /// Windows 上按任务管理器同源口径（PDH `% Processor Time`）读 CPU 使用率。
 ///
 /// 单独成文件是因为 `sysinfo` 在 Windows 上用 `100 - %Idle Time`，

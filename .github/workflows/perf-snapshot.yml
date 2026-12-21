@@ -82,6 +82,8 @@ jobs:
             "${{ matrix.build_os }}" "${{ matrix.build_arch }}" release
 
       - name: perf.snapshot smoke (fields + latency)
+        env:
+          SYSINFORMER_PERF_DEBUG: '1'
         run: |
           LIB="utils-support-native-sysinformer/src/main/resources/native/${{ matrix.platform }}/${{ matrix.lib }}"
           OUT="perf-smoke-${{ matrix.platform }}.txt"
