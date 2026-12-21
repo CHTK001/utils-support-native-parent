@@ -57,19 +57,23 @@ jobs:
             smoke: true
             cross_linker: ''
           - platform: darwin-x86_64
-            runs-on: macos-15-intel
+            # 交叉编译：在 ubuntu 上用 cargo-zigbuild（zig 自带 Darwin libc 存根），
+            # 不消耗昂贵的 macOS runner；Mach-O 架构由 `file` 校验。
+            runs-on: ubuntu-22.04
             triple: x86_64-apple-darwin
             lib: librust_link.dylib
             file_expect: 'Mach-O 64-bit.*x86_64'
             smoke: false
             cross_linker: ''
+            zigbuild: true
           - platform: darwin-aarch64
-            runs-on: macos-15
+            runs-on: ubuntu-22.04
             triple: aarch64-apple-darwin
             lib: librust_link.dylib
             file_expect: 'Mach-O 64-bit.*arm64'
             smoke: false
             cross_linker: ''
+            zigbuild: true
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runs-on }}
     defaults:
@@ -105,7 +109,34 @@ jobs:
             echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
           } >> "$GITHUB_ENV"
 
+      - name: Install zig + cargo-zigbuild (macOS cross)
+        if: matrix.zigbuild == true
+        run: |
+          set -e
+          # 用 zig0.14 具体版本包：`zig` 是元包，依赖 zig-dev/llvm 链，
+          # 在部分镜像里解析失败；固定版本包更稳。
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zig0.14
+          sudo ln -sf /usr/bin/zig0.14 /usr/local/bin/zig
+          zig version
+          cargo install cargo-zigbuild --version 0.19.8 --locked
+
+      - name: Build (cargo zigbuild, macOS cdylib)
+        if: matrix.zigbuild == true
+        run: |
+          cargo zigbuild --release --target ${{ matrix.triple }} \
+            --manifest-path utils-support-native-link/src/main/rust/Cargo.toml
+          LIB="utils-support-native-link/src/main/rust/target/${{ matrix.triple }}/release/${{ matrix.lib }}"
+          test -f "$LIB" || {
+            echo "ASSERT FAIL missing artifact: $LIB"
+            find utils-support-native-link -name '${{ matrix.lib }}' -print || true
+            exit 1
+          }
+          echo "CARGO_LIB=$LIB" >> "$GITHUB_ENV"
+          ls -la "$LIB"
+
       - name: Build (cargo release, cdylib)
+        if: matrix.zigbuild != true
         run: |
           cargo build --release --target ${{ matrix.triple }} \
             --manifest-path utils-support-native-link/src/main/rust/Cargo.toml
