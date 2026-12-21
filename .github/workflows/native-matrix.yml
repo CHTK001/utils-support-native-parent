@@ -23,6 +23,7 @@ on:
       - 'utils-support-native-video-codec/**'
       - 'utils-support-native-video-processor/**'
       - 'utils-support-native-ffmpeg/**'
+      - 'utils-support-native-image-processor/**'
       - '.github/workflows/native-matrix.yml'
   pull_request:
     paths:
@@ -33,6 +34,7 @@ on:
       - 'utils-support-native-video-codec/**'
       - 'utils-support-native-video-processor/**'
       - 'utils-support-native-ffmpeg/**'
+      - 'utils-support-native-image-processor/**'
       - '.github/workflows/native-matrix.yml'
 
 concurrency:
@@ -54,6 +56,7 @@ jobs:
           - utils-support-native-video-codec
           - utils-support-native-video-processor
           - utils-support-native-ffmpeg
+          - utils-support-native-image-processor
         platform:
           - windows-x86_64
           - linux-x86_64
@@ -92,6 +95,7 @@ jobs:
             *video-codec)     echo "stem=chua_native_video_codec" >> "$GITHUB_OUTPUT" ;;
             *video-processor) echo "stem=video_processor" >> "$GITHUB_OUTPUT" ;;
             *ffmpeg)          echo "stem=ffmpeg_rust" >> "$GITHUB_OUTPUT" ;;
+            *image-processor) echo "stem=image_processor" >> "$GITHUB_OUTPUT" ;;
           esac
 
       - name: Build
@@ -196,6 +200,7 @@ jobs:
             *video-codec)     NEED="Java_com_chua_nativevideocodec_support_NativeVideoCodec_getVersion Java_com_chua_nativevideocodec_support_NativeVideoCodec_h264Decode" ;;
             *video-processor) NEED="Java_com_chua_video_processor_support_bridge_VideoProcessorBridge_transcodeToHls Java_com_chua_video_processor_support_bridge_VideoProcessorBridge_getVersion" ;;
             *ffmpeg)          NEED="ffmpeg_version ffmpeg_codec_available ffmpeg_free_string" ;;
+            *image-processor) NEED="process_image process_image_shared free_result" ;;
           esac
           test -n "$NEED" || { echo "ASSERT FAIL no expectation defined for module ${{ matrix.module }}"; exit 1; }
           # 导出给后续步骤。NEED 原先只是本步骤的 shell 局部变量，跨步骤不存在；
