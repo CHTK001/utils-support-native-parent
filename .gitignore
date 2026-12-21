@@ -49,6 +49,10 @@ __pycache__/
 # anydoc 0.2.5 及其传递依赖均为开放版本范围，锁文件不入库则 CI 每次构建
 # 都会重新解析依赖，产物不可复现。理由同 sysinformer / imageopt。
 !utils-support-native-anydoc/src/main/rust/Cargo.lock
+# 例外：utils-support-native-image-processor 的 Cargo.lock **必须入库**
+# 本模块交付编好的 cdylib；image 0.25 / fast_image_resize 5 等依赖为开放版本范围，
+# 锁文件不入库则 CI 四平台构建会各自重新解析依赖，产物不可复现。理由同上。
+!utils-support-native-image-processor/src/main/rust/Cargo.lock
 # block: added by cleanup script 2026-11-04 10:30
 # ===== exceptions: dev snapshot / build / runtime junk must never enter git history =====
 *.out

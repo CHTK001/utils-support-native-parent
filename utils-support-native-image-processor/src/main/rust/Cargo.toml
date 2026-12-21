@@ -1,0 +1,29 @@
+[package]
+name = "image_processor"
+version = "0.2.0"
+edition = "2021"
+description = "NLIP 无关的图像处理 cdylib：resize / erode / dilate / binarize / rotate，扁平 C ABI 供 Panama FFM 调用"
+license = "Apache-2.0"
+
+[lib]
+# 必须与 Java 侧 System.mapLibraryName("image_processor") 的期望一致：
+# 产物名为 image_processor.dll / libimage_processor.so / libimage_processor.dylib
+name = "image_processor"
+crate-type = ["cdylib"]
+
+[dependencies]
+# 图像解码/编码（PNG/JPEG）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# 高质量且带 SIMD 的缩放
+fast_image_resize = "5"
+# JSON 参数解析
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 并行化形态学操作
+rayon = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
