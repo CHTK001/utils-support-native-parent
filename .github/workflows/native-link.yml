@@ -1,0 +1,281 @@
+name: native-link
+
+# rust_link 交叉编译：Linux x86_64 原生构建 + Linux aarch64 交叉编译。
+# 产物回填到分支 build/link-native-artifacts，由维护者合并到 main。
+#
+# 本模块只支持 Linux（AF_PACKET 原始帧 socket），Windows/macOS 在 JNI 层显式返回
+# unsupported，因此不构建无意义的 stub 产物。校验流程：架构 → JNI 导出符号（整 token
+# 匹配）→ x86_64 腿上以 root/CAP_NET_RAW 跑真实 lo 原始帧 / 802.1Q VLAN 回环冒烟。
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_back:
+        description: '构建通过后把 Linux 产物提交回仓库（默认否）'
+        required: false
+        type: boolean
+        default: false
+  push:
+    paths:
+      - 'utils-support-native-link/**'
+      - '.github/workflows/native-link.yml'
+  pull_request:
+    paths:
+      - 'utils-support-native-link/**'
+      - '.github/workflows/native-link.yml'
+
+concurrency:
+  group: link-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runs-on: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+            lib: librust_link.so
+            file_expect: 'ELF 64-bit.*x86-64'
+            smoke: true
+            cross_linker: ''
+          - platform: linux-aarch64
+            runs-on: ubuntu-22.04
+            triple: aarch64-unknown-linux-gnu
+            lib: librust_link.so
+            # Ubuntu `file` 对 aarch64 ELF 的描述：ELF 64-bit LSB shared object, ARM aarch64, ...
+            file_expect: 'ELF 64-bit.*aarch64'
+            smoke: false
+            cross_linker: aarch64-linux-gnu-gcc
+          - platform: windows-x86_64
+            runs-on: windows-2022
+            triple: x86_64-pc-windows-msvc
+            lib: rust_link.dll
+            file_expect: 'PE32\+.*x86-64'
+            smoke: true
+            cross_linker: ''
+          - platform: darwin-x86_64
+            runs-on: macos-15-intel
+            triple: x86_64-apple-darwin
+            lib: librust_link.dylib
+            file_expect: 'Mach-O 64-bit.*x86_64'
+            smoke: false
+            cross_linker: ''
+          - platform: darwin-aarch64
+            runs-on: macos-15
+            triple: aarch64-apple-darwin
+            lib: librust_link.dylib
+            file_expect: 'Mach-O 64-bit.*arm64'
+            smoke: false
+            cross_linker: ''
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runs-on }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          set -e
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.triple }}
+          rustc --version
+          cargo --version
+
+      - name: Install cross linker (aarch64)
+        if: matrix.cross_linker != ''
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          ${{ matrix.cross_linker }} --version | head -1
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=${{ matrix.cross_linker }}"
+            echo "CC_aarch64_unknown_linux_gnu=${{ matrix.cross_linker }}"
+            echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Build (cargo release, cdylib)
+        run: |
+          cargo build --release --target ${{ matrix.triple }} \
+            --manifest-path utils-support-native-link/src/main/rust/Cargo.toml
+          LIB="utils-support-native-link/src/main/rust/target/${{ matrix.triple }}/release/${{ matrix.lib }}"
+          test -f "$LIB" || {
+            echo "ASSERT FAIL missing artifact: $LIB"
+            find utils-support-native-link -name '${{ matrix.lib }}' -print || true
+            exit 1
+          }
+          echo "CARGO_LIB=$LIB" >> "$GITHUB_ENV"
+          ls -la "$LIB"
+
+      - name: Stage artifact into resources
+        run: |
+          LIB="$CARGO_LIB"
+          test -f "$LIB" || { echo "ASSERT FAIL missing artifact: $LIB"; exit 1; }
+          mkdir -p "utils-support-native-link/src/main/resources/native/${{ matrix.platform }}"
+          cp "$LIB" "utils-support-native-link/src/main/resources/native/${{ matrix.platform }}/${{ matrix.lib }}"
+          echo "LIB_PATH=utils-support-native-link/src/main/resources/native/${{ matrix.platform }}/${{ matrix.lib }}" >> "$GITHUB_ENV"
+          ls -la "utils-support-native-link/src/main/resources/native/${{ matrix.platform }}"
+
+      - name: Check architecture
+        # `file` 在 Windows runner 的 Git Bash 里不稳；Windows/macOS 腿只做导出符号校验
+        if: matrix.runs-on == 'ubuntu-22.04'
+        run: |
+          file "$LIB_PATH"
+          file "$LIB_PATH" | grep -qE '${{ matrix.file_expect }}' \
+            || { echo "ASSERT FAIL architecture mismatch, expected /${{ matrix.file_expect }}/"; exit 1; }
+          echo "ASSERT ok   architecture /${{ matrix.file_expect }}/"
+
+      - name: Check exports
+        # 不用 nm（Git Bash 的 nm 不解析部分目标格式）：对二进制做整 token 精确匹配。
+        # JNI 导出的符号名 = Java_<包>_<类>_<方法>；LC_ALL=C 保证 tr/sort 按字节处理。
+        run: |
+          LC_ALL=C tr -c 'A-Za-z0-9_' '\n' < "$LIB_PATH" | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols.txt"
+          sed -e 's/^_//' "$RUNNER_TEMP/symbols.txt" \
+            | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols_norm.txt"
+          cat "$RUNNER_TEMP/symbols.txt" "$RUNNER_TEMP/symbols_norm.txt" \
+            | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols_match.txt"
+          {
+            echo "### ${{ matrix.platform }} 导出的标识符（前 40 个，共 $(wc -l < "$RUNNER_TEMP/symbols.txt") 个）"
+            echo '```'
+            head -40 "$RUNNER_TEMP/symbols.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          NEED="Java_com_chua_link_support_bridge_RustLinkBridge_isSupported \
+                Java_com_chua_link_support_bridge_RustLinkBridge_getVersion \
+                Java_com_chua_link_support_bridge_RustLinkBridge_neighborSupported \
+                Java_com_chua_link_support_bridge_RustLinkBridge_neighborProbe \
+                Java_com_chua_link_support_bridge_RustLinkBridge_openSocket \
+                Java_com_chua_link_support_bridge_RustLinkBridge_sendFrame \
+                Java_com_chua_link_support_bridge_RustLinkBridge_receiveFrame \
+                Java_com_chua_link_support_bridge_RustLinkBridge_setPromiscuous \
+                Java_com_chua_link_support_bridge_RustLinkBridge_closeSocket"
+          for sym in $NEED; do
+            if grep -qxF -- "$sym" "$RUNNER_TEMP/symbols_match.txt"; then
+              echo "ASSERT ok   export $sym"
+            else
+              echo "ASSERT FAIL missing export: $sym"
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-java@v4
+        if: matrix.smoke != false
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: JNI runtime smoke (neighbor table)
+        if: matrix.platform == 'windows-x86_64'
+        # Windows 上原始帧不可用（需 Npcap），冒烟验证邻居表：能力可用 + 返回结构合法。
+        # runner 上没有同网段对端，不断言命中具体 IP。
+        run: |
+          rm -rf target/smoke
+          javac -encoding UTF-8 -d target/smoke \
+            utils-support-native-link/src/smoke/java/com/chua/link/support/bridge/RustLinkBridge.java
+          "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge "$(pwd)/$LIB_PATH"
+
+      - name: JNI runtime smoke (root/CAP_NET_RAW raw + VLAN loopback)
+        if: matrix.smoke != false && matrix.platform == 'linux-x86_64'
+        # GitHub ubuntu runner 的普通用户没有 CAP_NET_RAW，这里用 sudo 以 root 运行；
+        # 冒烟类只包含最小 JNI 声明，不依赖 common-starter / Maven，直接加载刚构建的 .so。
+        run: |
+          rm -rf target/smoke
+          javac -encoding UTF-8 -d target/smoke \
+            utils-support-native-link/src/smoke/java/com/chua/link/support/bridge/RustLinkBridge.java
+          sudo env "PATH=$PATH" "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge "$(pwd)/$LIB_PATH"
+
+      - name: Stage artifact for upload
+        run: |
+          M="utils-support-native-link"
+          P="${{ matrix.platform }}"
+          rm -rf stage
+          mkdir -p "stage/$M/native/$P"
+          cp "$LIB_PATH" "stage/$M/native/$P/"
+          ls -la "stage/$M/native/$P"
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}-link
+          path: stage
+          if-no-files-found: error
+
+  collect:
+    name: commit artifacts back
+    needs: build
+    # always() 保证任一平台失败时另一平台的产物仍能回填
+    if: >-
+      always()
+      && (github.event_name == 'push'
+          || (github.event_name == 'workflow_dispatch' && inputs.commit_back))
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-link'
+          path: dl
+          merge-multiple: true
+      - name: Report build outcome per platform
+        run: |
+          {
+            echo "### 已回填的产物"
+            echo '```'
+            find dl \( -name '*.so' -o -name '*.dll' -o -name '*.dylib' \) 2>/dev/null | sed 's#^dl/##' || true
+            echo '```'
+            echo ""
+            echo "build job: ${{ needs.build.result }}；产物推送到分支 \`build/link-native-artifacts\`，请维护者合并回 main。"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Place artifacts and push branch
+        env:
+          ARTIFACT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          set +o pipefail
+          LOG="$RUNNER_TEMP/commit.log"
+          BRANCH="build/link-native-artifacts"
+          {
+            for d in dl/*/; do
+              [ -d "$d" ] || continue
+              M=$(basename "$d")
+              [ -d "$d/native" ] || continue
+              mkdir -p "$M/src/main/resources"
+              cp -R "$d/native" "$M/src/main/resources/"
+            done
+            echo "== 待提交内容 =="
+            git status --porcelain -- 'utils-support-native-link/src/main/resources/native'
+            git config user.name "github-actions[bot]"
+            git config user.email "actions@users.noreply.github.com"
+            if git diff --quiet -- 'utils-support-native-link/src/main/resources/native' \
+               && [ -z "$(git ls-files --others --exclude-standard 'utils-support-native-link/src/main/resources/native')" ]; then
+              echo "产物与仓库一致，无需提交"
+              exit 0
+            fi
+            git add 'utils-support-native-link/src/main/resources/native'
+            git commit -m "由 native-link workflow 自动回填 Linux 动态库"
+            git push --force \
+              "https://x-access-token:${ARTIFACT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+              "HEAD:refs/heads/${BRANCH}"
+          } 2>&1 | tee "$LOG"
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            msg=$(tail -c 1200 "$LOG" | tr -d '\r' | tr '\n' '%0A')
+            echo "::error title=回填失败（exit $code）::$msg"
+            exit "$code"
+          fi
+          echo "产物已推送到 $BRANCH，等待维护者合并"
