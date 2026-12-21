@@ -291,7 +291,7 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
      * @param localAddress 本机 IPv4（4 字节）
      * @param cidr         判定用的 CIDR
      */
-    private record InterfaceBinding(LinkDevice device, byte[] localAddress, String cidr) {
+    static record InterfaceBinding(LinkDevice device, byte[] localAddress, String cidr) {
 
         /**
          * 判断地址是否与本机同段。
