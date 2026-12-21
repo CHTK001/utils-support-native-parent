@@ -26,6 +26,22 @@ mod model;
 /// 跨平台基线（sysinfo）。
 mod common;
 
+/// 主机性能扩展快照（`perf.snapshot`）：公共模型 + 工具（三平台共用）。
+mod perf;
+
+/// 各平台 `perf.snapshot` 采集实现（与 `platform` 同口径按目标平台单文件编译）。
+#[cfg(target_os = "windows")]
+#[path = "perf_windows.rs"]
+mod perf_platform;
+
+#[cfg(target_os = "linux")]
+#[path = "perf_linux.rs"]
+mod perf_platform;
+
+#[cfg(target_os = "macos")]
+#[path = "perf_macos.rs"]
+mod perf_platform;
+
 /// Windows 上按任务管理器同源口径（PDH `% Processor Time`）读 CPU 使用率。
 ///
 /// 单独成文件是因为 `sysinfo` 在 Windows 上用 `100 - %Idle Time`，
@@ -135,6 +151,19 @@ pub(crate) fn dispatch(op: &str, args: &str) -> String {
                 "gpus": platform_value("gpu.list"),
             });
             serde_json::to_string(&Envelope::ok(v)).unwrap_or_default()
+        }
+
+        // ---------- 跨平台：主机性能扩展快照（性能页专用，三平台一套 JSON 契约） ----------
+        // Windows / Linux / macOS 各自在 perf_*.rs 内实现，字段与 Java `PerfSnapshotVO` 同名。
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        "perf.snapshot" => match perf_platform::collect() {
+            Ok(v) => serde_json::to_string(&Envelope::ok(v)).unwrap_or_default(),
+            Err(e) => serde_json::to_string(&Envelope::<()>::err(e)).unwrap_or_default(),
+        },
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        "perf.snapshot" => {
+            serde_json::to_string(&Envelope::<()>::err(model::unsupported("perf.snapshot", PLATFORM)))
+                .unwrap_or_default()
         }
 
         // ---------- 其余全部交给平台实现 ----------

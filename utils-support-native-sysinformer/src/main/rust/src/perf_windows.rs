@@ -1,0 +1,978 @@
+//! Windows 平台 `perf.snapshot` 实现：WMI（Win32_Processor / 存储命名空间 / GPU 性能计数器 /
+//! PerfOS 内存 / 电池 WMI 类）+ CPUID + registry + 可选 `nvidia-smi`。
+//!
+//! 口径与 `win-perf-agent.ps1` 一致：WMI 查询失败或字段为空时保持 `None`，不填 0 冒充。
+
+use crate::perf::*;
+use std::collections::{BTreeMap, HashMap};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{WIN32_ERROR, ERROR_SUCCESS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE,
+};
+
+type Row = HashMap<String, wmi::Variant>;
+
+fn v_str(r: &Row, k: &str) -> Option<String> {
+    match r.get(k) {
+        Some(wmi::Variant::String(s)) => {
+            let t = s.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn v_u64(r: &Row, k: &str) -> Option<u64> {
+    match r.get(k) {
+        Some(wmi::Variant::UI8(x)) => Some(*x),
+        Some(wmi::Variant::UI4(x)) => Some(*x as u64),
+        Some(wmi::Variant::UI2(x)) => Some(*x as u64),
+        Some(wmi::Variant::UI1(x)) => Some(*x as u64),
+        Some(wmi::Variant::I8(x)) if *x >= 0 => Some(*x as u64),
+        Some(wmi::Variant::I4(x)) if *x >= 0 => Some(*x as u64),
+        Some(wmi::Variant::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn v_i64(r: &Row, k: &str) -> Option<i64> {
+    match r.get(k) {
+        Some(wmi::Variant::I8(x)) => Some(*x),
+        Some(wmi::Variant::I4(x)) => Some(*x as i64),
+        Some(wmi::Variant::UI8(x)) => Some(*x as i64),
+        Some(wmi::Variant::UI4(x)) => Some(*x as i64),
+        Some(wmi::Variant::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn v_f64(r: &Row, k: &str) -> Option<f64> {
+    match r.get(k) {
+        Some(wmi::Variant::R8(x)) => Some(*x),
+        Some(wmi::Variant::R4(x)) => Some(*x as f64),
+        Some(wmi::Variant::UI8(x)) => Some(*x as f64),
+        Some(wmi::Variant::UI4(x)) => Some(*x as f64),
+        Some(wmi::Variant::I8(x)) => Some(*x as f64),
+        Some(wmi::Variant::I4(x)) => Some(*x as f64),
+        Some(wmi::Variant::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn v_bool(r: &Row, k: &str) -> Option<bool> {
+    match r.get(k) {
+        Some(wmi::Variant::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+/// 执行 WMI 查询，失败返回空列表（单项能力失败不影响其它分区）。
+fn query(conn: &wmi::WMIConnection, sql: &str) -> Vec<Row> {
+    conn.raw_query::<Row>(sql).unwrap_or_default()
+}
+
+/// 执行 ROOT\WMI 查询。
+fn query_wmi(sql: &str) -> Vec<Row> {
+    match wmi::WMIConnection::with_namespace_path("ROOT\\WMI") {
+        Ok(c) => c.raw_query::<Row>(sql).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/* ==================== CPU ==================== */
+
+/// CPUID 基本信息：`(family_hex, model_hex, stepping)` 与指令集列表。
+fn cpuid_basics() -> (Option<String>, Option<String>, Option<String>, Vec<String>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__cpuid, __cpuid_count};
+        let mut sets: Vec<String> = Vec::new();
+        let mut push = |s: &str| {
+            if !sets.iter().any(|x| x == s) {
+                sets.push(s.to_string());
+            }
+        };
+        unsafe {
+            let l0 = __cpuid(0);
+            let max_basic = l0.eax;
+            let l1 = __cpuid(1);
+            let eax = l1.eax;
+            let stepping = eax & 0xF;
+            let mut family = (eax >> 8) & 0xF;
+            let mut model = (eax >> 4) & 0xF;
+            let ext_family = (eax >> 20) & 0xFF;
+            let ext_model = (eax >> 16) & 0xF;
+            if family == 0xF {
+                family += ext_family;
+            }
+            if family == 0x6 || family == 0xF {
+                model += ext_model << 4;
+            }
+            let edx = l1.edx;
+            let ecx = l1.ecx;
+            for (bit, name) in [
+                (0, "fpu"), (1, "vme"), (2, "de"), (3, "pse"), (4, "tsc"), (5, "msr"), (6, "pae"),
+                (7, "mce"), (8, "cx8"), (9, "apic"), (11, "sep"), (12, "mtrr"), (13, "pge"),
+                (14, "mca"), (15, "cmov"), (16, "pat"), (17, "pse36"), (19, "clflush"), (23, "mmx"),
+                (24, "fxsr"), (25, "sse"), (26, "sse2"),
+            ] {
+                if (edx >> bit) & 1 != 0 {
+                    push(name);
+                }
+            }
+            for (bit, name) in [
+                (0, "sse3"), (1, "pclmulqdq"), (9, "ssse3"), (12, "fma"), (13, "cx16"),
+                (19, "sse4_1"), (20, "sse4_2"), (22, "movbe"), (23, "popcnt"), (25, "aes"),
+                (26, "xsave"), (28, "avx"), (29, "f16c"), (30, "rdrand"), (31, "hypervisor"),
+            ] {
+                if (ecx >> bit) & 1 != 0 {
+                    push(name);
+                }
+            }
+            if max_basic >= 7 {
+                let l7 = __cpuid_count(7, 0);
+                for (bit, name) in [
+                    (3, "bmi1"), (5, "avx2"), (8, "bmi2"), (9, "erms"), (10, "invpcid"),
+                    (16, "avx512f"), (17, "avx512dq"), (18, "rdseed"), (19, "adx"),
+                    (21, "avx512ifma"), (26, "avx512pf"), (27, "avx512er"), (28, "avx512cd"),
+                    (29, "sha_ni"), (30, "avx512bw"), (31, "avx512vl"),
+                ] {
+                    if (l7.ebx >> bit) & 1 != 0 {
+                        push(name);
+                    }
+                }
+                for (bit, name) in [
+                    (1, "avx512vbmi"), (6, "avx512_vbmi2"), (8, "gfni"), (9, "vaes"),
+                    (10, "vpclmulqdq"), (11, "avx512_vnni"), (12, "avx512_bitalg"), (14, "avx512_vpopcntdq"),
+                ] {
+                    if (l7.ecx >> bit) & 1 != 0 {
+                        push(name);
+                    }
+                }
+            }
+            let ext = __cpuid(0x8000_0000);
+            if ext.eax >= 0x8000_0001 {
+                let e1 = __cpuid(0x8000_0001);
+                if (e1.edx >> 29) & 1 != 0 {
+                    push("lm");
+                }
+                if (e1.edx >> 20) & 1 != 0 {
+                    push("nx");
+                }
+                if (e1.edx >> 26) & 1 != 0 {
+                    push("pdpe1gb");
+                }
+                if (e1.edx >> 27) & 1 != 0 {
+                    push("rdtscp");
+                }
+                if (e1.ecx >> 5) & 1 != 0 {
+                    push("abm");
+                }
+                if (e1.ecx >> 6) & 1 != 0 {
+                    push("sse4a");
+                }
+                if (e1.ecx >> 2) & 1 != 0 {
+                    push("svm");
+                }
+            }
+            if ext.eax >= 0x8000_0007 {
+                let e7 = __cpuid(0x8000_0007);
+                if (e7.edx >> 8) & 1 != 0 {
+                    push("invariant_tsc");
+                }
+            }
+            return (
+                Some(format!("0x{family:X}")),
+                Some(format!("0x{model:X}")),
+                Some(stepping.to_string()),
+                sets,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (None, None, None, Vec::new())
+    }
+}
+
+/// 微码版本：注册表 `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\Update Revision`。
+fn cpu_microcode() -> Option<String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub: Vec<u16> = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0".encode_utf16().collect();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut buf = [0u8; 16];
+        let mut len = buf.len() as u32;
+        let mut ty = REG_VALUE_TYPE::default();
+        let name: Vec<u16> = "Update Revision\0".encode_utf16().collect();
+        let rc = RegQueryValueExW(
+            hkey,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        );
+        let _ = RegCloseKey(hkey);
+        if rc != ERROR_SUCCESS || len < 4 {
+            return None;
+        }
+        let rev = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if rev == 0 || rev == u32::MAX {
+            None
+        } else {
+            Some(format!("0x{rev:X}"))
+        }
+    }
+}
+
+fn fill_cpu(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
+    let rows = query(wmi, "SELECT Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, CurrentClockSpeed, CurrentVoltage, L2CacheSize, L3CacheSize, VirtualizationFirmwareEnabled, VMMonitorModeExtensions FROM Win32_Processor");
+    let mut cpu = Cpu::default();
+    let (family, model, stepping, sets) = cpuid_basics();
+    cpu.family = family;
+    cpu.model = model;
+    cpu.stepping = stepping;
+    cpu.microcode = cpu_microcode();
+    cpu.instruction_sets = sets;
+    if let Some(r) = rows.first() {
+        cpu.vendor = v_str(r, "Manufacturer");
+        cpu.sockets = Some(rows.len() as i64);
+        let mut phys = 0i64;
+        let mut logical = 0i64;
+        let mut max_mhz = 0f64;
+        let mut cur_sum = 0f64;
+        let mut cur_n = 0i64;
+        let mut l2 = 0i64;
+        let mut l3 = 0i64;
+        let mut virt = None;
+        let mut volt: Option<f64> = None;
+        for row in &rows {
+            phys += v_u64(row, "NumberOfCores").unwrap_or(0) as i64;
+            logical += v_u64(row, "NumberOfLogicalProcessors").unwrap_or(0) as i64;
+            if let Some(v) = v_f64(row, "MaxClockSpeed") {
+                max_mhz = max_mhz.max(v);
+            }
+            if let Some(v) = v_f64(row, "CurrentClockSpeed") {
+                cur_sum += v;
+                cur_n += 1;
+            }
+            l2 = l2.max(v_u64(row, "L2CacheSize").unwrap_or(0) as i64);
+            l3 = l3.max(v_u64(row, "L3CacheSize").unwrap_or(0) as i64);
+            if virt.is_none() {
+                virt = v_bool(row, "VirtualizationFirmwareEnabled").or_else(|| v_bool(row, "VMMonitorModeExtensions"));
+            }
+            if volt.is_none() {
+                if let Some(cv) = v_u64(row, "CurrentVoltage") {
+                    if cv > 0 {
+                        let v = if cv & 0x80 != 0 { (cv & 0x7F) as f64 / 10.0 } else { cv as f64 / 10.0 };
+                        if v > 0.2 && v < 3.0 {
+                            volt = Some((v * 1000.0).round() / 1000.0);
+                        }
+                    }
+                }
+            }
+        }
+        if phys > 0 {
+            cpu.physical_cores = Some(phys);
+        }
+        if logical > 0 {
+            cpu.logical_cores = Some(logical);
+        }
+        if l2 > 0 {
+            cpu.l2_kb = Some(l2);
+        }
+        if l3 > 0 {
+            cpu.l3_kb = Some(l3);
+        }
+        cpu.virtualization = virt;
+        cpu.core_voltage_v = volt;
+        if max_mhz > 0.0 {
+            cpu.max_freq_mhz = Some(round1(max_mhz));
+            cpu.base_mhz = Some(round1(max_mhz));
+        }
+        if cur_n > 0 {
+            cpu.current_mhz = Some(round1(cur_sum / cur_n as f64));
+        }
+    }
+    // 每核使用率 / 内核占比（PerfOS_Processor 格式化计数器）
+    let procs = query(wmi, "SELECT Name, PercentProcessorTime, PercentPrivilegedTime FROM Win32_PerfFormattedData_PerfOS_Processor");
+    let mut total_cpu = None;
+    let mut total_kernel = None;
+    let mut cores: Vec<(u32, f64, f64)> = Vec::new();
+    for r in &procs {
+        let Some(name) = v_str(r, "Name") else {
+            continue;
+        };
+        let usage = v_f64(r, "PercentProcessorTime");
+        let kernel = v_f64(r, "PercentPrivilegedTime");
+        if name == "_Total" {
+            total_cpu = usage;
+            total_kernel = kernel;
+        } else if let Ok(n) = name.parse::<u32>() {
+            cores.push((n, usage.unwrap_or(0.0), kernel.unwrap_or(0.0)));
+        }
+    }
+    cores.sort_by_key(|c| c.0);
+    for (_, u, k) in &cores {
+        cpu.core_usage.push(round1((*u).clamp(0.0, 100.0)));
+        cpu.core_kernel.push(round1((*k).clamp(0.0, 100.0)));
+    }
+    cpu.kernel_percent = total_kernel.map(|v| round1(v.clamp(0.0, 100.0)));
+    if cpu.current_mhz.is_none() {
+        cpu.current_mhz = total_cpu.map(|_| 0.0).filter(|_| false);
+    }
+    // 平均频率：Processor Information 的 ProcessorFrequency（MHz），失败回落 currentMhz
+    if let Some(freq) = query(
+        wmi,
+        "SELECT Name, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'",
+    )
+    .first()
+    .and_then(|r| v_f64(r, "ProcessorFrequency"))
+    {
+        if freq > 0.0 {
+            cpu.avg_freq_mhz = Some(round1(freq));
+            if cpu.current_mhz.is_none() {
+                cpu.current_mhz = Some(round1(freq));
+            }
+        }
+    }
+    if cpu.avg_freq_mhz.is_none() {
+        cpu.avg_freq_mhz = cpu.current_mhz;
+    }
+    // 温度 / 温度上限：MSAcpi_ThermalZoneTemperature（十分之一开尔文）
+    let zones = query_wmi("SELECT InstanceName, CurrentTemperature, CriticalTripPoint FROM MSAcpi_ThermalZoneTemperature");
+    let mut temps: Vec<f64> = Vec::new();
+    let mut limit: Option<f64> = None;
+    for z in &zones {
+        if let Some(raw) = v_f64(z, "CurrentTemperature") {
+            let c = raw / 10.0 - 273.15;
+            if (5.0..=120.0).contains(&c) {
+                temps.push(round1(c));
+            }
+        }
+        if let Some(raw) = v_f64(z, "CriticalTripPoint") {
+            let c = raw / 10.0 - 273.15;
+            if (40.0..=130.0).contains(&c) {
+                limit = Some(limit.map_or(c, |v: f64| v.min(c)));
+            }
+        }
+    }
+    cpu.temperature_c = temps.first().copied();
+    cpu.core_temps_c = temps;
+    cpu.temperature_limit_c = limit.map(round1);
+    snap.cpu = Some(cpu);
+}
+
+/* ==================== 内存 ==================== */
+
+fn fill_memory(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
+    let mut mem = Memory::default();
+    if let Some(r) = query(wmi, "SELECT AvailableBytes, CommittedBytes, CommitLimit, CacheBytes, PoolPagedBytes, PoolNonpagedBytes, ModifiedPageListBytes, StandbyCacheCoreBytes, StandbyCacheNormalPriorityBytes, StandbyCacheReserveBytes, FreeAndZeroPageListBytes FROM Win32_PerfFormattedData_PerfOS_Memory").first() {
+        let avail = v_u64(r, "AvailableBytes");
+        let free = v_u64(r, "FreeAndZeroPageListBytes");
+        mem.available_bytes = avail.map(|v| v as i64);
+        mem.free_bytes = free.map(|v| v as i64);
+        mem.committed_bytes = v_u64(r, "CommittedBytes").map(|v| v as i64);
+        mem.commit_limit_bytes = v_u64(r, "CommitLimit").map(|v| v as i64);
+        mem.cache_bytes = v_u64(r, "CacheBytes").map(|v| v as i64);
+        mem.pool_paged_bytes = v_u64(r, "PoolPagedBytes").map(|v| v as i64);
+        mem.pool_nonpaged_bytes = v_u64(r, "PoolNonpagedBytes").map(|v| v as i64);
+        mem.modified_bytes = v_u64(r, "ModifiedPageListBytes").map(|v| v as i64);
+        let standby = v_u64(r, "StandbyCacheCoreBytes").unwrap_or(0)
+            + v_u64(r, "StandbyCacheNormalPriorityBytes").unwrap_or(0)
+            + v_u64(r, "StandbyCacheReserveBytes").unwrap_or(0);
+        if standby > 0 {
+            mem.standby_bytes = Some(standby as i64);
+        }
+    }
+    // 物理内存总量 + 硬件保留（物理内存条合计 - OS 可见）
+    let (total, reserved) = memory_total_from_wmi(wmi);
+    mem.total_bytes = total.map(|v| v as i64);
+    mem.visible_bytes = total.map(|v| v as i64);
+    mem.hardware_reserved_bytes = reserved.map(|v| v as i64);
+    // 已压缩：Memory Compression 进程的私有工作集（Windows 10/11 真实读数，无该进程时为 None）
+    let proc_rows = query(wmi, "SELECT Name, WorkingSetPrivate FROM Win32_PerfFormattedData_PerfProc_Process");
+    for r in &proc_rows {
+        if v_str(r, "Name").map(|n| n.eq_ignore_ascii_case("Memory Compression")).unwrap_or(false) {
+            if let Some(v) = v_u64(r, "WorkingSetPrivate") {
+                mem.compressed_bytes = Some(v as i64);
+                break;
+            }
+        }
+    }
+    snap.memory = Some(mem);
+}
+
+/// 物理内存总量（GlobalMemoryStatusEx）与硬件保留（内存条合计 - 总量）。
+fn memory_total_from_wmi(wmi: &wmi::WMIConnection) -> (Option<u64>, Option<u64>) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 {
+        return (None, None);
+    }
+    let total = st.total_phys;
+    let mem_rows = query(wmi, "SELECT Capacity FROM Win32_PhysicalMemory");
+    let sum_cap: u64 = mem_rows.iter().filter_map(|r| v_u64(r, "Capacity")).sum();
+    let reserved = if sum_cap > 0 && sum_cap >= total { Some(sum_cap - total) } else { None };
+    (Some(total), reserved)
+}
+
+/* ==================== 磁盘 ==================== */
+
+/// 把 `MSFT_PhysicalDisk.MediaType` 数字映射为文本。
+fn media_type_text(v: Option<u64>) -> Option<String> {
+    match v {
+        Some(3) => Some("HDD".to_string()),
+        Some(4) => Some("SSD".to_string()),
+        Some(5) => Some("SCM".to_string()),
+        _ => None,
+    }
+}
+
+/// 把 `MSFT_PhysicalDisk.BusType` 数字映射为文本。
+fn bus_type_text(v: Option<u64>) -> Option<String> {
+    match v {
+        Some(1) => Some("SCSI".to_string()),
+        Some(2) => Some("ATAPI".to_string()),
+        Some(3) => Some("ATA".to_string()),
+        Some(6) => Some("FibreChannel".to_string()),
+        Some(7) => Some("USB".to_string()),
+        Some(8) => Some("RAID".to_string()),
+        Some(9) => Some("iSCSI".to_string()),
+        Some(10) => Some("SAS".to_string()),
+        Some(11) => Some("SATA".to_string()),
+        Some(12) => Some("SD".to_string()),
+        Some(13) => Some("MMC".to_string()),
+        Some(14) => Some("Virtual".to_string()),
+        Some(15) => Some("FileBackedVirtual".to_string()),
+        Some(16) => Some("StorageSpaces".to_string()),
+        Some(17) => Some("NVMe".to_string()),
+        Some(18) => Some("SCM".to_string()),
+        Some(19) => Some("UFS".to_string()),
+        _ => None,
+    }
+}
+
+/// 把 `MSFT_PhysicalDisk.HealthStatus` 数字映射为文本。
+fn health_text(v: Option<u64>) -> Option<String> {
+    match v {
+        Some(0) => Some("Healthy".to_string()),
+        Some(1) => Some("Warning".to_string()),
+        Some(2) => Some("Unhealthy".to_string()),
+        _ => None,
+    }
+}
+
+/// 从 PDH/WMI 实例名 `"0 C: D: E:"` 取整盘序号。
+fn disk_instance_index(name: &str) -> Option<String> {
+    let t = name.trim();
+    if t.starts_with('_') {
+        return None;
+    }
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+fn fill_disks(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
+    let phys = query(
+        wmi,
+        "SELECT DeviceId, FriendlyName, SerialNumber, MediaType, BusType, HealthStatus, Size, FirmwareVersion FROM MSFT_PhysicalDisk",
+    );
+    let disks_meta = query(wmi, "SELECT Number, PartitionStyle FROM MSFT_Disk");
+    let parts = query(wmi, "SELECT DiskNumber, DriveLetter, Size FROM MSFT_Partition");
+    // 性能数据：格式化（速率/活跃/响应）与原始（累计字节）
+    let perf_disk = query(
+        wmi,
+        "SELECT Name, PercentDiskTime, AvgDisksecPerTransfer, DiskReadBytesPersec, DiskWriteBytesPersec FROM Win32_PerfFormattedData_PerfDisk_PhysicalDisk",
+    );
+    let raw_disk = query(
+        wmi,
+        "SELECT Name, DiskReadBytesPersec, DiskWriteBytesPersec FROM Win32_PerfRawData_PerfDisk_PhysicalDisk",
+    );
+    let mut perf_by_idx: HashMap<String, &Row> = HashMap::new();
+    for r in &perf_disk {
+        if let Some(name) = v_str(r, "Name") {
+            if let Some(idx) = disk_instance_index(&name) {
+                perf_by_idx.insert(idx, r);
+            }
+        }
+    }
+    let mut raw_by_idx: HashMap<String, &Row> = HashMap::new();
+    for r in &raw_disk {
+        if let Some(name) = v_str(r, "Name") {
+            if let Some(idx) = disk_instance_index(&name) {
+                raw_by_idx.insert(idx, r);
+            }
+        }
+    }
+    // 盘符 → 分区表
+    let mut letters_by_disk: HashMap<String, Vec<String>> = HashMap::new();
+    for p in &parts {
+        let disk_no = v_u64(p, "DiskNumber").map(|v| v.to_string());
+        let letter = v_str(p, "DriveLetter");
+        if let (Some(dn), Some(l)) = (disk_no, letter) {
+            if !l.is_empty() {
+                letters_by_disk.entry(dn).or_default().push(format!("{l}:"));
+            }
+        }
+    }
+    let mut style_by_disk: HashMap<String, String> = HashMap::new();
+    for m in &disks_meta {
+        let no = v_u64(m, "Number").map(|v| v.to_string());
+        let style = match v_u64(m, "PartitionStyle") {
+            Some(0) => Some("MBR".to_string()),
+            Some(1) => Some("GPT".to_string()),
+            Some(2) => Some("RAW".to_string()),
+            _ => None,
+        };
+        if let (Some(n), Some(s)) = (no, style) {
+            style_by_disk.insert(n, s);
+        }
+    }
+    let mut out = Vec::new();
+    let mut idx = 0i64;
+    for r in &phys {
+        let mut d = Disk::default();
+        d.index = Some(idx);
+        idx += 1;
+        let dev_id = v_u64(r, "DeviceId").map(|v| v.to_string());
+        d.device = Some(format!("PhysicalDrive{}", dev_id.clone().unwrap_or_else(|| "0".to_string())));
+        d.model = v_str(r, "FriendlyName");
+        d.serial = v_str(r, "SerialNumber");
+        d.firmware = v_str(r, "FirmwareVersion");
+        d.media_type = media_type_text(v_u64(r, "MediaType"));
+        d.bus_type = bus_type_text(v_u64(r, "BusType"));
+        d.size_bytes = v_u64(r, "Size").map(|v| v as i64);
+        d.health = health_text(v_u64(r, "HealthStatus"));
+        if let Some(id) = &dev_id {
+            if let Some(style) = style_by_disk.get(id) {
+                d.partition_style = Some(style.clone());
+            }
+            if let Some(ls) = letters_by_disk.get(id) {
+                let mut v = ls.clone();
+                v.sort();
+                v.dedup();
+                d.volumes = v;
+            }
+            if let Some(pr) = perf_by_idx.get(id) {
+                d.active_percent = v_f64(pr, "PercentDiskTime").map(|v| round1(v.clamp(0.0, 100.0)));
+                d.avg_response_ms = v_f64(pr, "AvgDisksecPerTransfer").map(|s| round2(s * 1000.0));
+                d.read_kbps = v_f64(pr, "DiskReadBytesPersec").map(|v| round1(v / 1024.0));
+                d.write_kbps = v_f64(pr, "DiskWriteBytesPersec").map(|v| round1(v / 1024.0));
+            }
+            if let Some(rr) = raw_by_idx.get(id) {
+                d.read_total_bytes = v_u64(rr, "DiskReadBytesPersec").map(|v| v as i64);
+                d.write_total_bytes = v_u64(rr, "DiskWriteBytesPersec").map(|v| v as i64);
+            }
+        }
+        out.push(d);
+    }
+    snap.disks = out;
+}
+
+/* ==================== GPU ==================== */
+
+/// 从 `pid_..._luid_0xAAAA_0xBBBB_phys_0_eng_0_engtype_3D` 提取 `(luid, engine_type)`。
+fn parse_engine_instance(name: &str) -> Option<(String, String)> {
+    let luid_pos = name.find("_luid_")? + "_luid_".len();
+    let phys_pos = name[luid_pos..].find("_phys_")? + luid_pos;
+    let luid = name[luid_pos..phys_pos].to_string();
+    let type_pos = name.find("_engtype_").map(|p| p + "_engtype_".len()).unwrap_or(name.len());
+    let ty = name.get(type_pos..).unwrap_or("").trim();
+    let ty = if ty.is_empty() { "Other".to_string() } else { ty.to_string() };
+    Some((luid, ty))
+}
+
+/// 从 `luid_0xAAAA_0xBBBB_phys_0` 提取 luid。
+fn parse_memory_instance(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("luid_")?;
+    let phys_pos = rest.find("_phys_")?;
+    Some(rest[..phys_pos].to_string())
+}
+
+/// 按 PS 代理同口径聚合 GPU 引擎与显存（主 LUID = 专用+共享显存最大者）。
+fn gpu_engine_usage(wmi: &wmi::WMIConnection) -> (Option<f64>, Vec<Engine>, Option<i64>, Option<i64>) {
+    let engines_rows = query(
+        wmi,
+        "SELECT Name, UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine",
+    );
+    let mut by_luid: BTreeMap<String, (usize, BTreeMap<String, f64>)> = BTreeMap::new();
+    for r in &engines_rows {
+        let Some(name) = v_str(r, "Name") else {
+            continue;
+        };
+        let Some((luid, ty)) = parse_engine_instance(&name) else {
+            continue;
+        };
+        let u = v_f64(r, "UtilizationPercentage").unwrap_or(0.0);
+        let e = by_luid.entry(luid).or_insert_with(|| (0, BTreeMap::new()));
+        e.0 += 1;
+        *e.1.entry(ty).or_insert(0.0) += u;
+    }
+    let mem_rows = query(
+        wmi,
+        "SELECT Name, DedicatedUsage, SharedUsage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory",
+    );
+    let mut mem_by_luid: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for r in &mem_rows {
+        let Some(name) = v_str(r, "Name") else {
+            continue;
+        };
+        let Some(luid) = parse_memory_instance(&name) else {
+            continue;
+        };
+        let ded = v_u64(r, "DedicatedUsage").unwrap_or(0) as i64;
+        let shr = v_u64(r, "SharedUsage").unwrap_or(0) as i64;
+        let e = mem_by_luid.entry(luid).or_insert((0, 0));
+        e.0 += ded;
+        e.1 += shr;
+    }
+    let mut primary: Option<String> = None;
+    let mut best = i64::MIN;
+    for (k, (ded, shr)) in &mem_by_luid {
+        let score = ded + shr;
+        if score > best {
+            best = score;
+            primary = Some(k.clone());
+        }
+    }
+    if primary.is_none() || best <= 0 {
+        let mut best_count = 0usize;
+        for (k, (cnt, _)) in &by_luid {
+            if *cnt > best_count {
+                best_count = *cnt;
+                primary = Some(k.clone());
+            }
+        }
+    }
+    let Some(pl) = primary else {
+        return (None, Vec::new(), None, None);
+    };
+    let mut engines: Vec<Engine> = Vec::new();
+    let mut usage: Option<f64> = None;
+    if let Some((_, map)) = by_luid.get(&pl) {
+        let mut list: Vec<(String, f64)> = map
+            .iter()
+            .map(|(t, u)| (t.clone(), round1(u.min(100.0))))
+            .collect();
+        list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let sum: f64 = list.iter().map(|(_, u)| *u).sum();
+        usage = Some(round1(sum.min(100.0)));
+        engines = list
+            .into_iter()
+            .map(|(t, u)| Engine { kind: t, utilization: Some(u) })
+            .collect();
+    }
+    let (ded, shr) = mem_by_luid.get(&pl).copied().unwrap_or((0, 0));
+    (usage, engines, if mem_by_luid.contains_key(&pl) { Some(ded) } else { None }, if mem_by_luid.contains_key(&pl) { Some(shr) } else { None })
+}
+
+/// 虚拟显示适配器名称过滤（OrayIddDriver / GameViewer / Basic Display 等）。
+fn is_virtual_display(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["virtual", "idd", "parsec", "remote", "basic display", "basic render", "gameviewer", "oray", "mirage", "citrix", "vmware", "hyper-v", "qxl", "cirrus", "luminon"]
+        .iter()
+        .any(|k| n.contains(k))
+}
+
+/// 把 WMI `DriverDate`（`20240814000000.000000-000`）格式化为 `yyyy-MM-dd`。
+fn format_wmi_date(s: &str) -> Option<String> {
+    let t: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if t.len() >= 8 {
+        Some(format!("{}-{}-{}", &t[0..4], &t[4..6], &t[6..8]))
+    } else {
+        None
+    }
+}
+
+/// 读 nvidia-smi 的 CSV 输出。
+fn nvidia_rows() -> Vec<Vec<String>> {
+    let query = "name,memory.total,memory.used,utilization.gpu,temperature.gpu,fan.speed,power.draw,power.limit,clocks.current.graphics,clocks.max.graphics,clocks.current.memory,clocks.max.memory,driver_version";
+    let qarg = format!("--query-gpu={query}");
+    let Some(text) = cmd_output("nvidia-smi", &[qarg.as_str(), "--format=csv,noheader,nounits"]) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.split(',').map(|s| s.trim().to_string()).collect())
+        .collect()
+}
+
+/// nvidia-smi 温度上限（部分驱动支持 `temperature.gpu.tlimit`）。
+fn nvidia_tlimits() -> Vec<Option<f64>> {
+    let Some(text) = cmd_output(
+        "nvidia-smi",
+        &["--query-gpu=temperature.gpu.tlimit", "--format=csv,noheader,nounits"],
+    ) else {
+        return Vec::new();
+    };
+    text.lines().map(|l| l.trim().parse::<f64>().ok()).collect()
+}
+
+fn fill_gpus(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
+    let rows = query(
+        wmi,
+        "SELECT Name, AdapterCompatibility, DriverVersion, DriverDate, AdapterRAM FROM Win32_VideoController",
+    );
+    let (usage, engines, ded, shr) = gpu_engine_usage(wmi);
+    let nv = nvidia_rows();
+    let tl = nvidia_tlimits();
+    let mut out: Vec<Gpu> = Vec::new();
+    let mut nv_idx = 0usize;
+    let mut first_real = true;
+    for r in &rows {
+        let Some(name) = v_str(r, "Name") else {
+            continue;
+        };
+        if is_virtual_display(&name) {
+            continue;
+        }
+        let compat = v_str(r, "AdapterCompatibility").unwrap_or_default();
+        let vendor = if compat.to_ascii_lowercase().contains("nvidia") || name.to_ascii_lowercase().contains("nvidia") || name.to_ascii_lowercase().contains("geforce") || name.to_ascii_lowercase().contains("quadro") {
+            "NVIDIA"
+        } else if compat.to_ascii_lowercase().contains("advanced micro") || compat.to_ascii_lowercase().contains("amd") || compat.to_ascii_lowercase().contains("radeon") {
+            "AMD"
+        } else if compat.to_ascii_lowercase().contains("intel") {
+            "Intel"
+        } else if compat.to_ascii_lowercase().contains("apple") {
+            "Apple"
+        } else {
+            compat.as_str()
+        };
+        let mut g = Gpu::default();
+        g.name = Some(name.clone());
+        g.vendor = if vendor.is_empty() { None } else { Some(vendor.to_string()) };
+        g.driver_version = v_str(r, "DriverVersion");
+        g.driver_date = v_str(r, "DriverDate").as_deref().and_then(format_wmi_date);
+        let ram = v_u64(r, "AdapterRAM").unwrap_or(0);
+        if ram > 0 {
+            g.memory_total = Some(ram as i64);
+        }
+        if first_real {
+            g.usage_percent = usage;
+            g.engines = engines.clone();
+            if ded.is_some() && ded != Some(0) {
+                g.memory_used = ded;
+            }
+            g.shared_used = shr;
+            first_real = false;
+        }
+        if vendor == "NVIDIA" && nv_idx < nv.len() {
+            let f = &nv[nv_idx];
+            if f.len() >= 13 {
+                let num = |i: usize| f[i].parse::<f64>().ok().filter(|v| v.is_finite());
+                let mib = |i: usize| num(i).map(|v| (v * 1_048_576.0) as i64);
+                if let Some(v) = mib(1) {
+                    g.memory_total = Some(v);
+                }
+                if let Some(v) = mib(2) {
+                    if g.memory_used.is_none() {
+                        g.memory_used = Some(v);
+                    }
+                }
+                if let Some(v) = num(3) {
+                    if g.usage_percent.is_none() {
+                        g.usage_percent = Some(v);
+                    }
+                }
+                g.temperature_c = num(4);
+                g.max_temperature_c = tl.get(nv_idx).copied().flatten();
+                g.fan_percent = num(5);
+                g.power_w = num(6);
+                g.power_limit_w = num(7);
+                g.core_freq_mhz = num(8);
+                g.max_core_freq_mhz = num(9);
+                g.mem_freq_mhz = num(10);
+                g.max_mem_freq_mhz = num(11);
+                if !f[12].is_empty() && g.driver_version.is_none() {
+                    g.driver_version = Some(f[12].clone());
+                }
+            }
+            nv_idx += 1;
+        }
+        out.push(g);
+    }
+    // 没有任何真实适配器但 nvidia-smi 有输出时，直接用 nvidia-smi 补一条
+    if out.is_empty() && !nv.is_empty() {
+        let f = &nv[0];
+        if f.len() >= 13 {
+            let mut g = Gpu::default();
+            g.name = Some(f[0].clone());
+            g.vendor = Some("NVIDIA".to_string());
+            let num = |i: usize| f[i].parse::<f64>().ok().filter(|v| v.is_finite());
+            g.memory_total = num(1).map(|v| (v * 1_048_576.0) as i64);
+            g.memory_used = num(2).map(|v| (v * 1_048_576.0) as i64);
+            g.usage_percent = num(3);
+            g.temperature_c = num(4);
+            g.max_temperature_c = tl.first().copied().flatten();
+            g.fan_percent = num(5);
+            g.power_w = num(6);
+            g.power_limit_w = num(7);
+            g.core_freq_mhz = num(8);
+            g.max_core_freq_mhz = num(9);
+            g.mem_freq_mhz = num(10);
+            g.max_mem_freq_mhz = num(11);
+            g.driver_version = if f[12].is_empty() { None } else { Some(f[12].clone()) };
+            out.push(g);
+        }
+    }
+    snap.gpus = out;
+}
+
+/* ==================== 电池 ==================== */
+
+/// 电池化学代码（4 字节 ASCII 整数）→ 可读文本。
+fn battery_chemistry(v: Option<u64>) -> Option<String> {
+    let n = v?;
+    let bytes = n.to_le_bytes();
+    let code: String = bytes.iter().filter(|b| (32..=126).contains(*b)).map(|b| *b as char).collect::<String>().to_ascii_uppercase();
+    match code.as_str() {
+        "LION" => Some("锂离子 (Li-ion)".to_string()),
+        "LIP" => Some("锂聚合物 (Li-Po)".to_string()),
+        "NIMH" => Some("镍氢 (NiMH)".to_string()),
+        "NICD" => Some("镍镉 (NiCd)".to_string()),
+        "PBAC" => Some("铅酸 (Pb-Ac)".to_string()),
+        "" => None,
+        other => Some(other.to_string()),
+    }
+}
+
+/// 电池出厂日期（`yyyyMMdd` 或 `yyyy-MM-dd`）→ `yyyy-MM-dd`。
+fn battery_date(v: Option<u64>) -> Option<String> {
+    let n = v?;
+    let s = n.to_string();
+    if s.len() == 8 {
+        Some(format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8]))
+    } else {
+        None
+    }
+}
+
+fn fill_batteries(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
+    let wb = query(wmi, "SELECT Name, EstimatedChargeRemaining, BatteryStatus, DesignVoltage FROM Win32_Battery");
+    let bs = query_wmi("SELECT Charging, Discharging, PowerOnline, Voltage, Rate, RemainingCapacity FROM BatteryStatus");
+    let bt = query_wmi("SELECT Temperature FROM BatteryTemperature");
+    let bc = query_wmi("SELECT CycleCount FROM BatteryCycleCount");
+    let bf = query_wmi("SELECT FullChargedCapacity FROM BatteryFullChargedCapacity");
+    let bi = query_wmi("SELECT DesignedCapacity, ManufactureName, SerialNumber, Chemistry, ManufactureDate FROM BatteryStaticData");
+    let mut out = Vec::new();
+    for (i, b) in wb.iter().enumerate() {
+        let mut bat = Battery::default();
+        let name = v_str(b, "Name").unwrap_or_else(|| "System Battery".to_string());
+        bat.name = Some(name.clone());
+        bat.model = Some(name);
+        let pct = v_f64(b, "EstimatedChargeRemaining");
+        bat.percentage = pct;
+        let st = bs.get(i);
+        let charging = st.and_then(|s| v_bool(s, "Charging")).unwrap_or(false);
+        let discharging = st.and_then(|s| v_bool(s, "Discharging")).unwrap_or(false);
+        let online = st.and_then(|s| v_bool(s, "PowerOnline")).unwrap_or(false);
+        let state = if charging {
+            "charging"
+        } else if discharging {
+            "discharging"
+        } else if pct.map(|p| p >= 99.0).unwrap_or(false) && (st.is_none() || online) {
+            "full"
+        } else if online {
+            "charging"
+        } else {
+            "idle"
+        };
+        bat.state = Some(state.to_string());
+        let volt = st
+            .and_then(|s| v_f64(s, "Voltage"))
+            .filter(|v| *v > 0.0)
+            .map(|v| (v / 1000.0 * 1000.0).round() / 1000.0)
+            .or_else(|| v_f64(b, "DesignVoltage").filter(|v| *v > 0.0).map(|v| (v / 1000.0 * 1000.0).round() / 1000.0));
+        bat.voltage_v = volt;
+        if let Some(s) = bi.get(i) {
+            bat.design_mah = v_f64(s, "DesignedCapacity");
+            bat.manufacturer = v_str(s, "ManufactureName");
+            bat.serial = v_str(s, "SerialNumber");
+            bat.chemistry = battery_chemistry(v_u64(s, "Chemistry"));
+            bat.manufacture_date = battery_date(v_u64(s, "ManufactureDate"));
+        }
+        if let Some(f) = bf.get(i) {
+            bat.full_charge_mah = v_f64(f, "FullChargedCapacity");
+        }
+        if let Some(c) = bc.get(i) {
+            bat.cycle_count = v_i64(c, "CycleCount");
+        }
+        if let Some(t) = bt.get(i) {
+            if let Some(raw) = v_f64(t, "Temperature") {
+                if raw > 2731.0 {
+                    bat.temperature_c = Some(round1(raw / 10.0 - 273.15));
+                }
+            }
+        }
+        if let Some(s) = st {
+            let rem = v_f64(s, "RemainingCapacity");
+            let rate = v_f64(s, "Rate");
+            if let (Some(rc), Some(rt)) = (rem, rate) {
+                if rt > 0.0 {
+                    if state == "discharging" && rc > 0.0 {
+                        bat.time_to_empty_sec = Some((rc / rt * 3600.0).round() as i64);
+                    } else if state == "charging" {
+                        if let Some(full) = bat.full_charge_mah {
+                            if full > rc {
+                                bat.time_to_full_sec = Some(((full - rc) / rt * 3600.0).round() as i64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(bat);
+    }
+    snap.batteries = out;
+}
+
+/* ==================== 网络 ==================== */
+
+fn fill_nets(snap: &mut PerfSnapshot) {
+    // Windows 上 sysinfo 的 Networks 两次刷新即可得到每条网卡的实时吞吐
+    snap.nets = nets_rates(0);
+}
+
+/// 采集一次 Windows 性能扩展快照。
+pub(crate) fn collect() -> Result<PerfSnapshot, String> {
+    let mut snap = PerfSnapshot::default();
+    snap.source = Some("local-windows".to_string());
+    let wmi = wmi::WMIConnection::new().map_err(|e| format!("连接 WMI 失败: {e}"))?;
+    fill_cpu(&mut snap, &wmi);
+    fill_memory(&mut snap, &wmi);
+    fill_disks(&mut snap, &wmi);
+    fill_gpus(&mut snap, &wmi);
+    fill_batteries(&mut snap, &wmi);
+    fill_nets(&mut snap);
+    Ok(snap)
+}
