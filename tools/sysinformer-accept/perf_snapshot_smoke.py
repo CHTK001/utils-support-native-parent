@@ -150,6 +150,10 @@ def main():
             fail(f"disk[0].sizeBytes 无效: {first.get('sizeBytes')!r}")
         if args.platform in ("windows", "linux") and (first.get("logicalSectorBytes") or 0) <= 0:
             fail(f"disk[0].logicalSectorBytes 无效: {first.get('logicalSectorBytes')!r}")
+        if not (first.get("volumes") or []):
+            fail("disk[0].volumes 为空（首盘至少应有一个挂载点/盘符）")
+        else:
+            ok(f"disk[0].volumes = {first.get('volumes')}")
     else:
         fail("disks 为空")
 
