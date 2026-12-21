@@ -2246,6 +2246,12 @@ fn op_action_exec(args: &Value) -> String {
                 "跨进程关闭 fd 需注入或 ptrace 级能力，本模块不做注入类动作",
             );
         }
+        ActionKind::EmptyWorkingSet | ActionKind::EmptySystemWorkingSets => {
+            return unsupported_reason(
+                "action.exec(释放工作集)",
+                "工作集（Working Set）是 Windows 概念，macOS 无对应接口",
+            );
+        }
     };
 
     let action = ActionResult {

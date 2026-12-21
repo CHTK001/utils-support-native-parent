@@ -7,7 +7,7 @@ use crate::perf::*;
 use std::collections::{BTreeMap, HashMap};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{WIN32_ERROR, ERROR_SUCCESS};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE,
 };
@@ -77,11 +77,11 @@ fn query(conn: &wmi::WMIConnection, sql: &str) -> Vec<Row> {
     conn.raw_query::<Row>(sql).unwrap_or_default()
 }
 
-/// 执行 ROOT\WMI 查询。
-fn query_wmi(sql: &str) -> Vec<Row> {
-    match wmi::WMIConnection::with_namespace_path("ROOT\\WMI") {
-        Ok(c) => c.raw_query::<Row>(sql).unwrap_or_default(),
-        Err(_) => Vec::new(),
+/// 在指定命名空间连接上执行查询（连接由调用方复用，避免每条查询重建 COM 连接）。
+fn query_on(conn: Option<&wmi::WMIConnection>, sql: &str) -> Vec<Row> {
+    match conn {
+        Some(c) => c.raw_query::<Row>(sql).unwrap_or_default(),
+        None => Vec::new(),
     }
 }
 
@@ -225,7 +225,13 @@ fn cpu_microcode() -> Option<String> {
         if rc != ERROR_SUCCESS || len < 4 {
             return None;
         }
-        let rev = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        // Update Revision 是 8 字节 REG_BINARY：低 4 字节为 0 时，高 4 字节才是修订号（本机实测 00 00 00 00 EA 00 00 00 → 0xEA）
+        let lo = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let rev = if lo == 0 && len >= 8 {
+            u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]])
+        } else {
+            lo
+        };
         if rev == 0 || rev == u32::MAX {
             None
         } else {
@@ -234,7 +240,7 @@ fn cpu_microcode() -> Option<String> {
     }
 }
 
-fn fill_cpu(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
+fn fill_cpu(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, wmi_root: Option<&wmi::WMIConnection>) {
     let rows = query(wmi, "SELECT Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, CurrentClockSpeed, CurrentVoltage, L2CacheSize, L3CacheSize, VirtualizationFirmwareEnabled, VMMonitorModeExtensions FROM Win32_Processor");
     let mut cpu = Cpu::default();
     let (family, model, stepping, sets) = cpuid_basics();
@@ -349,21 +355,32 @@ fn fill_cpu(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
         cpu.avg_freq_mhz = cpu.current_mhz;
     }
     // 温度 / 温度上限：MSAcpi_ThermalZoneTemperature（十分之一开尔文）
-    let zones = query_wmi("SELECT InstanceName, CurrentTemperature, CriticalTripPoint FROM MSAcpi_ThermalZoneTemperature");
+    // 虚拟机/部分 BIOS 会给出占位热区（如 CriticalTripPoint=2940 → 20.85 °C）；只采信
+    // CriticalTripPoint 落在 40~130 °C 的热区的当前温度，避免把占位值当成 CPU 温度。
+    let zones = query_on(wmi_root, "SELECT InstanceName, CurrentTemperature, CriticalTripPoint FROM MSAcpi_ThermalZoneTemperature");
     let mut temps: Vec<f64> = Vec::new();
+    let mut temp_any: Option<f64> = None;
     let mut limit: Option<f64> = None;
     for z in &zones {
+        let crit = v_f64(z, "CriticalTripPoint").map(|raw| raw / 10.0 - 273.15).filter(|c| (40.0..=130.0).contains(c));
+        if let Some(c) = crit {
+            limit = Some(limit.map_or(c, |v: f64| v.min(c)));
+        }
         if let Some(raw) = v_f64(z, "CurrentTemperature") {
-            let c = raw / 10.0 - 273.15;
+            let c = round1(raw / 10.0 - 273.15);
             if (5.0..=120.0).contains(&c) {
-                temps.push(round1(c));
+                if crit.is_some() {
+                    temps.push(c);
+                }
+                if temp_any.is_none() {
+                    temp_any = Some(c);
+                }
             }
         }
-        if let Some(raw) = v_f64(z, "CriticalTripPoint") {
-            let c = raw / 10.0 - 273.15;
-            if (40.0..=130.0).contains(&c) {
-                limit = Some(limit.map_or(c, |v: f64| v.min(c)));
-            }
+    }
+    if temps.is_empty() {
+        if let Some(c) = temp_any {
+            temps.push(c);
         }
     }
     cpu.temperature_c = temps.first().copied();
@@ -502,13 +519,14 @@ fn disk_instance_index(name: &str) -> Option<String> {
     }
 }
 
-fn fill_disks(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
-    let phys = query(
-        wmi,
+fn fill_disks(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, storage: Option<&wmi::WMIConnection>) {
+    // MSFT_* 类位于 root\Microsoft\Windows\Storage 命名空间（不是默认的 root\cimv2）
+    let phys = query_on(
+        storage,
         "SELECT DeviceId, FriendlyName, SerialNumber, MediaType, BusType, HealthStatus, Size, FirmwareVersion FROM MSFT_PhysicalDisk",
     );
-    let disks_meta = query(wmi, "SELECT Number, PartitionStyle FROM MSFT_Disk");
-    let parts = query(wmi, "SELECT DiskNumber, DriveLetter, Size FROM MSFT_Partition");
+    let disks_meta = query_on(storage, "SELECT Number, PartitionStyle FROM MSFT_Disk");
+    let parts = query_on(storage, "SELECT DiskNumber, DriveLetter, Size FROM MSFT_Partition");
     // 性能数据：格式化（速率/活跃/响应）与原始（累计字节）
     let perf_disk = query(
         wmi,
@@ -540,18 +558,20 @@ fn fill_disks(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
         let disk_no = v_u64(p, "DiskNumber").map(|v| v.to_string());
         let letter = v_str(p, "DriveLetter");
         if let (Some(dn), Some(l)) = (disk_no, letter) {
-            if !l.is_empty() {
-                letters_by_disk.entry(dn).or_default().push(format!("{l}:"));
+            // MSFT_Partition.DriveLetter 是带填充空格的字符串（"C "，无盘符时为 " "）
+            let t = l.trim();
+            if t.len() == 1 && t.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
+                letters_by_disk.entry(dn).or_default().push(format!("{t}:"));
             }
         }
     }
     let mut style_by_disk: HashMap<String, String> = HashMap::new();
     for m in &disks_meta {
         let no = v_u64(m, "Number").map(|v| v.to_string());
+        // MSFT_Disk.PartitionStyle 枚举：0=Unknown 1=MBR 2=GPT（本机实测 GPT 盘为 2）
         let style = match v_u64(m, "PartitionStyle") {
-            Some(0) => Some("MBR".to_string()),
-            Some(1) => Some("GPT".to_string()),
-            Some(2) => Some("RAW".to_string()),
+            Some(1) => Some("MBR".to_string()),
+            Some(2) => Some("GPT".to_string()),
             _ => None,
         };
         if let (Some(n), Some(s)) = (no, style) {
@@ -877,13 +897,17 @@ fn battery_date(v: Option<u64>) -> Option<String> {
     }
 }
 
-fn fill_batteries(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
+fn fill_batteries(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, wmi_root: Option<&wmi::WMIConnection>) {
     let wb = query(wmi, "SELECT Name, EstimatedChargeRemaining, BatteryStatus, DesignVoltage FROM Win32_Battery");
-    let bs = query_wmi("SELECT Charging, Discharging, PowerOnline, Voltage, Rate, RemainingCapacity FROM BatteryStatus");
-    let bt = query_wmi("SELECT Temperature FROM BatteryTemperature");
-    let bc = query_wmi("SELECT CycleCount FROM BatteryCycleCount");
-    let bf = query_wmi("SELECT FullChargedCapacity FROM BatteryFullChargedCapacity");
-    let bi = query_wmi("SELECT DesignedCapacity, ManufactureName, SerialNumber, Chemistry, ManufactureDate FROM BatteryStaticData");
+    if wb.is_empty() {
+        // 台式机/服务器无电池：不再额外查询 ROOT\WMI 的 6 个电池类
+        return;
+    }
+    let bs = query_on(wmi_root, "SELECT Charging, Discharging, PowerOnline, Voltage, Rate, RemainingCapacity FROM BatteryStatus");
+    let bt = query_on(wmi_root, "SELECT Temperature FROM BatteryTemperature");
+    let bc = query_on(wmi_root, "SELECT CycleCount FROM BatteryCycleCount");
+    let bf = query_on(wmi_root, "SELECT FullChargedCapacity FROM BatteryFullChargedCapacity");
+    let bi = query_on(wmi_root, "SELECT DesignedCapacity, ManufactureName, SerialNumber, Chemistry, ManufactureDate FROM BatteryStaticData");
     let mut out = Vec::new();
     for (i, b) in wb.iter().enumerate() {
         let mut bat = Battery::default();
@@ -967,12 +991,33 @@ fn fill_nets(snap: &mut PerfSnapshot) {
 pub(crate) fn collect() -> Result<PerfSnapshot, String> {
     let mut snap = PerfSnapshot::default();
     snap.source = Some("local-windows".to_string());
+    // 分段耗时（诊断用）：设环境变量 SYSINFORMER_PERF_TRACE=1 时向 stderr 打点
+    let trace = std::env::var_os("SYSINFORMER_PERF_TRACE").is_some();
+    let mut mark_at = std::time::Instant::now();
+    macro_rules! mark {
+        ($name:expr) => {
+            if trace {
+                eprintln!("[perf] {}: {} ms", $name, mark_at.elapsed().as_millis());
+                mark_at = std::time::Instant::now();
+            }
+        };
+    }
     let wmi = wmi::WMIConnection::new().map_err(|e| format!("连接 WMI 失败: {e}"))?;
-    fill_cpu(&mut snap, &wmi);
+    mark!("connect-cimv2");
+    let wmi_root = wmi::WMIConnection::with_namespace_path("ROOT\\WMI").ok();
+    let storage = wmi::WMIConnection::with_namespace_path("ROOT\\Microsoft\\Windows\\Storage").ok();
+    mark!("connect-root-wmi+storage");
+    fill_cpu(&mut snap, &wmi, wmi_root.as_ref());
+    mark!("cpu");
     fill_memory(&mut snap, &wmi);
-    fill_disks(&mut snap, &wmi);
+    mark!("memory");
+    fill_disks(&mut snap, &wmi, storage.as_ref());
+    mark!("disks");
     fill_gpus(&mut snap, &wmi);
-    fill_batteries(&mut snap, &wmi);
+    mark!("gpus");
+    fill_batteries(&mut snap, &wmi, wmi_root.as_ref());
+    mark!("batteries");
     fill_nets(&mut snap);
+    mark!("nets");
     Ok(snap)
 }
