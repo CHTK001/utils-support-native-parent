@@ -92,6 +92,18 @@ jobs:
             python3 -X utf8 tools/sysinformer-accept/perf_snapshot_smoke.py "$LIB" \
               --platform "${{ matrix.expect }}" --max-ms "${{ matrix.max_ms }}" 2>&1
             rc=$?
+            if [ "${{ matrix.expect }}" = "macos" ]; then
+              {
+                echo "=== debug: diskutil list -plist"
+                diskutil list -plist 2>&1 || true
+                echo "=== debug: diskutil info -plist disk0"
+                diskutil info -plist disk0 2>&1 || true
+                echo "=== debug: diskutil info -plist disk1"
+                diskutil info -plist disk1 2>&1 || true
+                echo "=== debug: IOMedia whole disks"
+                ioreg -r -c IOMedia -w 0 2>/dev/null | grep -E '^\+-o |"BSD Name"|"Whole"|"Content"|"Size"|"Removable"|"Ejectable"|"Leaf"' | head -80 || true
+              } >> "$OUT"
+            fi
             echo "SMOKE_EXIT=$rc"
             exit $rc
           } | tee "$OUT"

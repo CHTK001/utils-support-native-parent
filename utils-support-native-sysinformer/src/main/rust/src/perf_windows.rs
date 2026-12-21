@@ -679,12 +679,13 @@ fn fill_disks(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, storage: Option
         if let Some(id) = &dev_id {
             if let Some(rc) = rel_by_id.get(id) {
                 if let Some(t) = v_f64(rc, "Temperature") {
-                    if (-20.0..=120.0).contains(&t) {
+                    // 虚拟盘（Msft Virtual Disk）的可靠性计数器把温度回报为 0，按无效值过滤；真实盘温度恒 > 0
+                    if t > 0.0 && t <= 120.0 {
                         d.temperature_c = Some(round1(t));
                     }
                 }
                 if let Some(t) = v_f64(rc, "TemperatureMax") {
-                    if (0.0..=150.0).contains(&t) {
+                    if t > 0.0 && t <= 150.0 {
                         d.temperature_max_c = Some(round1(t));
                     }
                 }
