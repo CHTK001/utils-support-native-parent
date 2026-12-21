@@ -69,6 +69,8 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
         cpu.model = Some(hex_text(&m));
     }
     cpu.stepping = sysctl("machdep.cpu.stepping");
+    // 微码：Intel Mac 的 sysctl 可能不暴露该键，取不到保持 None
+    cpu.microcode = sysctl("machdep.cpu.microcode_version").map(|v| hex_text(&v));
     cpu.sockets = Some(sysctl_u64("hw.packages").unwrap_or(1) as i64);
     cpu.physical_cores = sysctl_u64("hw.physicalcpu").map(|v| v as i64);
     cpu.logical_cores = sysctl_u64("hw.logicalcpu").map(|v| v as i64);
@@ -416,6 +418,9 @@ fn fill_disks(snap: &mut PerfSnapshot) {
         d.serial = sp_info.get(&r.id).and_then(|x| x.1.clone());
         d.firmware = sp_info.get(&r.id).and_then(|x| x.2.clone());
         d.size_bytes = dict_u64(info, "TotalSize").or(r.size).map(|v| v as i64);
+        // 扇区大小：diskutil info -plist 的 DeviceBlockSize（逻辑）/ PhysicalBlockSize（物理，部分系统版本才给）
+        d.logical_sector_bytes = dict_u64(info, "DeviceBlockSize").filter(|v| *v > 0).map(|v| v as i64);
+        d.physical_sector_bytes = dict_u64(info, "PhysicalBlockSize").filter(|v| *v > 0).map(|v| v as i64);
         d.bus_type = bus_raw.map(|b| match b.as_str() {
             "PCI-Express" => "NVMe".to_string(),
             other => other.to_string(),

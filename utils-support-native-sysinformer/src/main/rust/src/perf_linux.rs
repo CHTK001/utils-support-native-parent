@@ -467,6 +467,33 @@ fn parse_meminfo() -> HashMap<String, i64> {
     out
 }
 
+/// `/proc/iomem` 中 `System RAM` 区间总字节数（物理可用地址范围合计）。
+///
+/// 非 root 时内核可能把地址清零导致合计为 0，调用方按「无差值」处理。
+fn iomem_system_ram_bytes() -> i64 {
+    let Ok(text) = fs::read_to_string("/proc/iomem") else {
+        return 0;
+    };
+    let mut total = 0i64;
+    for line in text.lines() {
+        let Some((range, rest)) = line.split_once(" : ") else {
+            continue;
+        };
+        if rest.trim() != "System RAM" {
+            continue;
+        }
+        let Some((a, b)) = range.trim().split_once('-') else {
+            continue;
+        };
+        if let (Ok(s), Ok(e)) = (u64::from_str_radix(a.trim(), 16), u64::from_str_radix(b.trim(), 16)) {
+            if e >= s {
+                total = total.saturating_add((e - s + 1) as i64);
+            }
+        }
+    }
+    total
+}
+
 /// 汇总内存字段。
 fn fill_memory(snap: &mut PerfSnapshot) {
     let m = parse_meminfo();
@@ -481,6 +508,11 @@ fn fill_memory(snap: &mut PerfSnapshot) {
     let avail = kb("MemAvailable").or_else(|| Some(free.unwrap_or(0) + cached));
     mem.total_bytes = total;
     mem.visible_bytes = total;
+    // 硬件保留 = /proc/iomem 的 System RAM 合计 − MemTotal（差值在合理范围才采信，否则记 0）
+    if let Some(t) = total {
+        let ram = iomem_system_ram_bytes();
+        mem.hardware_reserved_bytes = Some(if ram > t && ram - t <= ram / 3 { ram - t } else { 0 });
+    }
     mem.free_bytes = free;
     mem.available_bytes = avail;
     mem.cache_bytes = Some(cached.saturating_mul(1024));
@@ -830,6 +862,8 @@ fn fill_drm_gpus() -> Vec<Gpu> {
         g.usage_percent = read_f64(dev.join("gpu_busy_percent"));
         g.memory_total = read_u64(dev.join("mem_info_vram_total")).map(|v| v as i64);
         g.memory_used = read_u64(dev.join("mem_info_vram_used")).map(|v| v as i64);
+        // 共享显存（AMD amdgpu 的 GTT 占用；其它驱动无对应 sysfs 属性时保持 null）
+        g.shared_used = read_u64(dev.join("mem_info_gtt_used")).map(|v| v as i64);
         for h in list_dir(dev.join("hwmon").to_string_lossy().as_ref()) {
             if let Some(t) = read_f64(h.join("temp1_input")) {
                 g.temperature_c = Some(round1(t / 1000.0));

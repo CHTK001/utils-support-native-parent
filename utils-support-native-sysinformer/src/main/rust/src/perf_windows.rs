@@ -58,6 +58,8 @@ fn v_f64(r: &Row, k: &str) -> Option<f64> {
         Some(wmi::Variant::R4(x)) => Some(*x as f64),
         Some(wmi::Variant::UI8(x)) => Some(*x as f64),
         Some(wmi::Variant::UI4(x)) => Some(*x as f64),
+        Some(wmi::Variant::UI2(x)) => Some(*x as f64),
+        Some(wmi::Variant::UI1(x)) => Some(*x as f64),
         Some(wmi::Variant::I8(x)) => Some(*x as f64),
         Some(wmi::Variant::I4(x)) => Some(*x as f64),
         Some(wmi::Variant::String(s)) => s.trim().parse().ok(),
@@ -201,6 +203,60 @@ fn cpuid_basics() -> (Option<String>, Option<String>, Option<String>, Vec<String
     }
 }
 
+/// CPUID 确定性缓存参数（Intel leaf 4 / AMD leaf 0x8000001D）：返回 `(l1_kb, l2_kb, l3_kb)`。
+///
+/// L1 没有 WMI 属性（`Win32_Processor` 只给 L2/L3），由 CPUID 取每个逻辑核的
+/// 数据缓存 + 指令缓存之和；L2/L3 作为 WMI 缺失时的兜底。
+fn cpuid_caches() -> (Option<i64>, Option<i64>, Option<i64>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__cpuid, __cpuid_count};
+        unsafe {
+            let l0 = __cpuid(0);
+            let ext = __cpuid(0x8000_0000);
+            let probe = |leaf: u32| -> (u64, u64, u64) {
+                let (mut l1, mut l2, mut l3) = (0u64, 0u64, 0u64);
+                for sub in 0..16u32 {
+                    let r = __cpuid_count(leaf, sub);
+                    let ty = r.eax & 0x1F;
+                    if ty == 0 {
+                        break;
+                    }
+                    let level = (r.eax >> 5) & 0x7;
+                    let ways = ((r.ebx >> 22) & 0x3FF) as u64 + 1;
+                    let parts = ((r.ebx >> 12) & 0x3FF) as u64 + 1;
+                    let line = (r.ebx & 0xFFF) as u64 + 1;
+                    let sets = r.ecx as u64 + 1;
+                    let kb = ways * parts * line * sets / 1024;
+                    match level {
+                        1 => l1 += kb,
+                        2 => l2 = l2.max(kb),
+                        3 => l3 = l3.max(kb),
+                        _ => {}
+                    }
+                }
+                (l1, l2, l3)
+            };
+            let (mut l1, mut l2, mut l3) = if l0.eax >= 4 { probe(4) } else { (0, 0, 0) };
+            if l1 == 0 && l2 == 0 && l3 == 0 && ext.eax >= 0x8000_001D {
+                let r = probe(0x8000_001D);
+                l1 = r.0;
+                l2 = r.1;
+                l3 = r.2;
+            }
+            return (
+                if l1 > 0 { Some(l1 as i64) } else { None },
+                if l2 > 0 { Some(l2 as i64) } else { None },
+                if l3 > 0 { Some(l3 as i64) } else { None },
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (None, None, None)
+    }
+}
+
 /// 微码版本：注册表 `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\Update Revision`。
 fn cpu_microcode() -> Option<String> {
     unsafe {
@@ -308,6 +364,15 @@ fn fill_cpu(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, wmi_root: Option<
         if cur_n > 0 {
             cpu.current_mhz = Some(round1(cur_sum / cur_n as f64));
         }
+    }
+    // 缓存：L1 无 WMI 属性（取 CPUID 确定性缓存参数），L2/L3 仅在 WMI 缺失时由 CPUID 兜底
+    let (cl1, cl2, cl3) = cpuid_caches();
+    cpu.l1_kb = cl1;
+    if cpu.l2_kb.is_none() {
+        cpu.l2_kb = cl2;
+    }
+    if cpu.l3_kb.is_none() {
+        cpu.l3_kb = cl3;
     }
     // 每核使用率 / 内核占比（PerfOS_Processor 格式化计数器）
     let procs = query(wmi, "SELECT Name, PercentProcessorTime, PercentPrivilegedTime FROM Win32_PerfFormattedData_PerfOS_Processor");
@@ -523,8 +588,24 @@ fn fill_disks(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, storage: Option
     // MSFT_* 类位于 root\Microsoft\Windows\Storage 命名空间（不是默认的 root\cimv2）
     let phys = query_on(
         storage,
-        "SELECT DeviceId, FriendlyName, SerialNumber, MediaType, BusType, HealthStatus, Size, FirmwareVersion FROM MSFT_PhysicalDisk",
+        "SELECT ObjectId, DeviceId, FriendlyName, SerialNumber, MediaType, BusType, HealthStatus, Size, FirmwareVersion, LogicalSectorSize, PhysicalSectorSize FROM MSFT_PhysicalDisk",
     );
+    // 存储可靠性计数器（与 Get-StorageReliabilityCounter 同源）：MSFT_StorageReliabilityCounter 不能直接实例查询，
+    // 只能经关联类 MSFT_PhysicalDiskToStorageReliabilityCounter 按 ObjectId 取（本机实测直接 SELECT 返回 0 行）。
+    let wql_escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut rel_by_id: HashMap<String, Row> = HashMap::new();
+    for r in &phys {
+        let (Some(id), Some(oid)) = (v_u64(r, "DeviceId").map(|v| v.to_string()), v_str(r, "ObjectId")) else {
+            continue;
+        };
+        let sql = format!(
+            "ASSOCIATORS OF {{MSFT_PhysicalDisk.ObjectId=\"{}\"}} WHERE AssocClass=MSFT_PhysicalDiskToStorageReliabilityCounter",
+            wql_escape(&oid)
+        );
+        if let Some(rc) = query_on(storage, &sql).into_iter().next() {
+            rel_by_id.insert(id, rc);
+        }
+    }
     let disks_meta = query_on(storage, "SELECT Number, PartitionStyle FROM MSFT_Disk");
     let parts = query_on(storage, "SELECT DiskNumber, DriveLetter, Size FROM MSFT_Partition");
     // 性能数据：格式化（速率/活跃/响应）与原始（累计字节）
@@ -593,7 +674,32 @@ fn fill_disks(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, storage: Option
         d.bus_type = bus_type_text(v_u64(r, "BusType"));
         d.size_bytes = v_u64(r, "Size").map(|v| v as i64);
         d.health = health_text(v_u64(r, "HealthStatus"));
+        d.logical_sector_bytes = v_u64(r, "LogicalSectorSize").filter(|v| *v > 0).map(|v| v as i64);
+        d.physical_sector_bytes = v_u64(r, "PhysicalSectorSize").filter(|v| *v > 0).map(|v| v as i64);
         if let Some(id) = &dev_id {
+            if let Some(rc) = rel_by_id.get(id) {
+                if let Some(t) = v_f64(rc, "Temperature") {
+                    if (-20.0..=120.0).contains(&t) {
+                        d.temperature_c = Some(round1(t));
+                    }
+                }
+                if let Some(t) = v_f64(rc, "TemperatureMax") {
+                    if (0.0..=150.0).contains(&t) {
+                        d.temperature_max_c = Some(round1(t));
+                    }
+                }
+                if let Some(w) = v_f64(rc, "Wear") {
+                    d.wear_percent = Some(w);
+                }
+                if let Some(h) = v_u64(rc, "PowerOnHours") {
+                    d.power_on_hours = Some(h as i64);
+                }
+                if let Some(c) = v_u64(rc, "StartStopCycleCount") {
+                    d.power_cycles = Some(c as i64);
+                }
+                d.read_errors_uncorrected = v_f64(rc, "ReadErrorsUncorrected");
+                d.write_errors_uncorrected = v_f64(rc, "WriteErrorsUncorrected");
+            }
             if let Some(style) = style_by_disk.get(id) {
                 d.partition_style = Some(style.clone());
             }
