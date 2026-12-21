@@ -80,6 +80,7 @@ utils-support-native-sysinformer-java8/     Java 8 JNA 绑定（独立模块）
 | `sensor.list` | — | 温度/风扇/电压。**平台上读不到传感器时返回 `ok=false` 并给出原因**（不是空列表），详见下表后的说明 | 见下 |
 | `memory.modules` | — | 物理内存条（DDR4/2666MHz/Kingston…） | Win WMI / Linux DMI 需 root |
 | `battery.list` | — | 电池列表（名称、百分比、状态、剩余/充满时间）。**无电池设备返回空列表**，不是错误 | — |
+| `perf.snapshot` | — | 主机性能扩展快照（性能页专用，字段与 Java `PerfSnapshotVO` 同名 camelCase）：CPU 规格/频率/温度/功耗（Linux RAPL、macOS powermetrics）/指令集/每核使用率、内存构成、物理磁盘（介质/总线/分区表/卷/SMART/吞吐/累计）、GPU（厂商/驱动/占用/显存/温度/风扇/功耗/频率/引擎）、电池（容量/循环/温度/化学）、网卡吞吐。三平台同一套契约，**取不到即 `null`、不填 0 冒充** | Windows WMI 需可用（部分计数需管理员）；Linux 可选 `smartctl`/`nvidia-smi`/`lsblk`；macOS 用系统自带命令，`powermetrics` 仅 root |
 
 > **`battery.list` 此前漏在文档外**（2026-10-04 补）：它在三平台都有实现
 > （`platform_windows.rs` / `platform_linux.rs` / `platform_macos.rs` 各有
@@ -115,6 +116,19 @@ utils-support-native-sysinformer-java8/     Java 8 JNA 绑定（独立模块）
 >
 > 另外：本 README 之前此处写的是「多半为空，见下」，而**「下」并不存在**
 > （悬空引用），措辞也与实际行为（`ok=false`）不符 —— 2026-10-04 一并修正。
+
+### `perf.snapshot`（主机性能扩展快照，三平台一套 JSON，2026-12-21 新增）
+
+| 文件 | 职责 |
+|---|---|
+| `perf.rs` | 公共模型（字段与 Java `PerfSnapshotVO` 同名 camelCase）+ `smartctl -j` JSON 合并 + 命令行/网卡吞吐工具 |
+| `perf_windows.rs` | WMI（`Win32_Processor` / `root\Microsoft\Windows\Storage` / `PerfOS_*` / GPU 性能计数器 / 电池 WMI 类）+ CPUID 指令集 + registry 微码 + `nvidia-smi` |
+| `perf_linux.rs` | `/proc` + `/sys` 直接读取（CPU/内存/磁盘/网卡/RAPL/cpufreq/hwmon/thermal/DRM/电池）+ 可选 `lsblk` / `smartctl` / `nvidia-smi` |
+| `perf_macos.rs` | `sysctl` / `top` / `vm_stat` / `netstat` / `diskutil` / `ioreg` / `system_profiler` / `pmset`，仅 root 尝试 `powermetrics`；`plist` 依赖只挂 macOS 目标 |
+
+- 调用：`sysinformer_call("perf.snapshot", "{}")` → `{ok:true,data:{source,cpu,memory,disks,gpus,batteries,nets}}`；取不到即 `null`，不填 0 冒充。
+- 上游消费：门户 `HostPerfService` 经 `HostPerfCollector` SPI 的 `native` 采集器调用（本机 Windows/Linux/macOS 三平台）；旧产物不含该 op 时回 `ok=false`（`平台 xxx 不支持该能力: perf.snapshot`），门户自动回落到脚本探针 / 常驻代理。
+- 产物：修改 Rust 源码后按常规流程触发 `native-sysinformer.yml` 重建四平台产物并回填 `src/main/resources/native/` 才随 jar 生效；本地 `cargo check --target <triple>` 可对三平台做静态校验，`cargo build --release --target x86_64-pc-windows-gnu` 可本机出 Windows DLL 用于开发验证（`-Dchua.sysinformer.native.path=<目录>` 覆盖动态库路径）。
 
 ### 进程级
 

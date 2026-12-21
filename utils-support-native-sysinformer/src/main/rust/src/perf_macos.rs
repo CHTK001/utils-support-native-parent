@@ -614,9 +614,15 @@ fn fill_batteries(snap: &mut PerfSnapshot) {
             bat.full_charge_mah = max_cap.map(|v| v as f64);
             bat.design_mah = design.map(|v| v as f64);
             bat.cycle_count = dict_u64(d, "CycleCount").map(|v| v as i64);
-            // AppleSmartBattery.Temperature 单位 0.01 K（如 2980 → 24.85 °C）
+            // AppleSmartBattery.Temperature：常见口径是 0.01 °C（3030 → 30.3 °C），
+            // 部分机型给 0.01 K；先按 0.01 °C 解释，落在合理区间才采用，否则尝试开尔文换算。
             if let Some(t) = dict_u64(d, "Temperature") {
-                let c = t as f64 / 100.0 - 273.15;
+                let centi_c = t as f64 / 100.0;
+                let c = if (0.0..=100.0).contains(&centi_c) {
+                    centi_c
+                } else {
+                    t as f64 / 100.0 - 273.15
+                };
                 if (-20.0..=100.0).contains(&c) {
                     bat.temperature_c = Some(round1(c));
                 }
