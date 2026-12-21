@@ -123,8 +123,8 @@ utils-support-native-sysinformer-java8/     Java 8 JNA 绑定（独立模块）
 |---|---|
 | `perf.rs` | 公共模型（字段与 Java `PerfSnapshotVO` 同名 camelCase）+ `smartctl -j` JSON 合并 + 命令行/网卡吞吐工具 |
 | `perf_windows.rs` | WMI（`Win32_Processor` / `root\Microsoft\Windows\Storage` / `PerfOS_*` / GPU 性能计数器 / 电池 WMI 类）+ CPUID 指令集 + registry 微码 + `nvidia-smi` |
-| `perf_linux.rs` | `/proc` + `/sys` 直接读取（CPU/内存/磁盘/网卡/RAPL/cpufreq/hwmon/thermal/DRM/电池）+ 可选 `lsblk` / `smartctl` / `nvidia-smi` |
-| `perf_macos.rs` | `sysctl` / `top` / `vm_stat` / `netstat` / `diskutil` / `ioreg` / `system_profiler` / `pmset`，仅 root 尝试 `powermetrics`；`plist` 依赖只挂 macOS 目标 |
+| `perf_linux.rs` | `/proc` + `/sys` + 块设备首扇区直读（CPU/内存/磁盘/网卡/RAPL/cpufreq/hwmon/thermal/DRM/电池；分区表 GPT/MBR 直接读 `/dev/<dev>`，不调用 `lsblk`）+ 可选 `smartctl` / `nvidia-smi` |
+| `perf_macos.rs` | CPU/内存直接调用 `libc::sysctlbyname` 与 Mach `host_processor_info` / `host_statistics64`（不再 fork `sysctl` / `top` / `vm_stat`）；磁盘/GPU/电池走 `diskutil` / `ioreg` / `system_profiler` / `pmset`，六个分区用 `std::thread::scope` 并发执行（墙钟取最慢一段）；仅 root 尝试 `powermetrics`；`plist` 依赖只挂 macOS 目标 |
 
 - 调用：`sysinformer_call("perf.snapshot", "{}")` → `{ok:true,data:{source,cpu,memory,disks,gpus,batteries,nets}}`；取不到即 `null`，不填 0 冒充。
 - 上游消费：门户 `HostPerfService` 经 `HostPerfCollector` SPI 的 `native` 采集器调用（本机 Windows/Linux/macOS 三平台）；旧产物不含该 op 时回 `ok=false`（`平台 xxx 不支持该能力: perf.snapshot`），门户自动回落到脚本探针 / 常驻代理。
@@ -134,6 +134,7 @@ utils-support-native-sysinformer-java8/     Java 8 JNA 绑定（独立模块）
   - **Linux**：`cpu.tdpW/ringFreqMhz/ringMaxFreqMhz/ringMinFreqMhz/ringRatio/avgEffectiveFreqMhz`；`gpu.driverDate/directXVersion/engines`；`battery.manufactureDate`；磁盘 SMART 细分字段依赖 `smartctl` 存在且盘型支持。已实现：`memory.hardwareReservedBytes` = `/proc/iomem` 的 `System RAM` 合计 − `MemTotal`（不可读或差值越界记 0）；AMD 核显 `gpu.sharedUsed` 取 `mem_info_gtt_used`。
   - **macOS**：`cpu.coreKernel/temperatureLimitC/pl1W/pl2W/pl1TimeWindowMs/pl2TimeWindowMs/tdpW/coreVoltageV/ringFreqMhz/ringMaxFreqMhz/ringMinFreqMhz/ringRatio/avgEffectiveFreqMhz/coreTempsC`、`memory.poolPagedBytes/poolNonpagedBytes`、`disk.activePercent/avgResponseMs/temperatureMaxC/criticalTemperatureC`、`gpu.driverDate/sharedUsed/maxTemperatureC/fanPercent/powerW/powerLimitW/coreFreqMhz/maxCoreFreqMhz/memFreqMhz/maxMemFreqMhz/directXVersion/engines`、`battery.manufactureDate/chemistry`。已实现：`cpu.microcode` 尝试 `machdep.cpu.microcode_version`（取不到为 `null`）；磁盘 `logicalSectorBytes/physicalSectorBytes` 取 `diskutil info -plist` 的 `DeviceBlockSize/PhysicalBlockSize`。
 - 回落/远程脚本通道口径：Windows 两套 PowerShell 探针（`win-perf-agent.ps1` / `RemoteWinPerfProbe`）输出的 JSON 覆盖全部 VO 字段键；Linux / macOS 的 POSIX 探针只用系统自带命令，依赖 `smartctl`、`powermetrics`（root）等可选工具的字段在没有该工具时为 `null`。
+- 四平台真机冒烟：`.github/workflows/perf-snapshot.yml` 在 windows-2022 / ubuntu-22.04 / macos-15-intel / macos-15 四类 runner 上各自构建动态库并运行 `tools/sysinformer-accept/perf_snapshot_smoke.py`（断言 `source`、CPU/内存/磁盘/网卡关键字段、Windows `l1Kb` 与扇区、耗时上限）；`native-sysinformer.yml` 的运行时冒烟同样内嵌 `perf.snapshot` 断言并打印读数。
 
 ### 进程级
 
