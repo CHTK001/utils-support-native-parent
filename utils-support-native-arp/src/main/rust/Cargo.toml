@@ -1,0 +1,31 @@
+[package]
+name = "rust_arp"
+version = "0.1.0"
+edition = "2021"
+authors = ["CH <ch@utils.com>"]
+license = "Apache-2.0"
+description = "LAN neighbor discovery (ARP/NDP) with JNI bindings for scatter prefiltering"
+
+[lib]
+name = "rust_arp"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# 零额外 crate：Linux 走 /proc/net/arp，Windows/macOS 明确报告「未知」，
+# 调用方回落纯 TCP 探活。离线构建必须可用，不引入 pnet / npcap / windows。
+
+[features]
+default = []
+
+# 发布产物只留必要符号：nmap 的发布 DLL 是 253 KB，本模块首版默认 release 带全量
+# 调试信息达 1.7 MB（体积、上传与内存都吃亏）。strip + opt-level=z 后应回到同一量级。
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
