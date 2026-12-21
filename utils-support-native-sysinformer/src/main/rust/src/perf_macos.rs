@@ -413,15 +413,41 @@ fn diskutil_list() -> Vec<RawDisk> {
                 }
             }
         }
+        // 合成 APFS 容器的卷不在 Partitions 里，而在 APFSVolumes 数组：
+        //  • 普通卷：MountPoint（如 /System/Volumes/Data）
+        //  • 系统卷：本身无 MountPoint，挂载点挂在 MountedSnapshots[].SnapshotMountPoint（如 "/"）
+        // CI darwin runner 实测（macOS 15）：只解析 Partitions 会导致物理盘 volumes 恒为空。
+        if let Some(vols) = d.get("APFSVolumes").and_then(|v| v.as_array()) {
+            for v in vols {
+                let Some(vd) = v.as_dictionary() else {
+                    continue;
+                };
+                let name = dict_str(vd, "VolumeName");
+                if let Some(mp) = dict_str(vd, "MountPoint") {
+                    mounts.push((Some(mp), name.clone()));
+                }
+                if let Some(snaps) = vd.get("MountedSnapshots").and_then(|x| x.as_array()) {
+                    for sn in snaps {
+                        if let Some(sd) = sn.as_dictionary() {
+                            if let Some(mp) = dict_str(sd, "SnapshotMountPoint") {
+                                mounts.push((Some(mp), name.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut stores = Vec::new();
         if let Some(arr) = d.get("APFSPhysicalStores").and_then(|v| v.as_array()) {
             for st in arr {
-                // 新版本 diskutil 的 APFSPhysicalStores 项可能是 {APFSPhysicalStore = "disk0s2"} 字典，
-                // 也可能是纯字符串 "disk0s2"，两种都要认（CI darwin runner 实测曾因只认字典丢掉整盘挂载点）。
+                // APFSPhysicalStores 项在不同 macOS 版本有三种形态：
+                //  • {APFSPhysicalStore = "disk0s2"}（diskutil info）
+                //  • {DeviceIdentifier = "disk0s2"}（diskutil list，macOS 15 CI 实测）
+                //  • 纯字符串 "disk0s2"
                 if let Some(s) = st.as_string() {
                     stores.push(s.to_string());
                 } else if let Some(sd) = st.as_dictionary() {
-                    if let Some(s) = dict_str(sd, "APFSPhysicalStore") {
+                    if let Some(s) = dict_str(sd, "APFSPhysicalStore").or_else(|| dict_str(sd, "DeviceIdentifier")) {
                         stores.push(s);
                     }
                 }
