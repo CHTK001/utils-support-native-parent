@@ -26,12 +26,13 @@
 
 | SPI 接口 | 别名 | 实现类 | 所在模块 | 状态 | 依据 |
 | --- | --- | --- | --- | --- | --- |
-| 无 | - | - | utils-support-native-link | 不支持 | 本模块不登记 SPI 索引；提供 Java 对象与 `LinkSocket` 直接 API，native 能力经 `RustLinkBridge` JNI 调用 |
+| ScatterHostPrefilter 门户实现 | `arp` | `com.chua.link.support.ArpScatterHostPrefilter` | utils-support-native-link | 支持 | 见 `META-INF/extensions/com.chua.common.support.scatter.prefilter.ScatterHostPrefilter`；链路层不可用时 `available()=false`，遮蔽为空、fail-open |
 
 ## 4. 任务：已完成
 
 - ~~新增链路层通用对象与 socket 风格底层模块~~（2026-12-21，证据：`mvn -o test -Dmaven.test.skip=false -DskipTests=false` Tests run 8 / Failures 0 / Errors 0 / Skipped 0；`cargo build --release --offline` Windows stub EXIT=0；`cargo check --target x86_64-unknown-linux-gnu --offline` EXIT=0；BOM=0 / U+FFFD=0）
 - ~~Linux `.so` 构建入库与 root/CAP_NET_RAW 回环验证~~（2026-12-21，证据：`192.168.200.200` 的 `mvn-build` 容器内 `cargo build --release` 产出 291280 字节 `librust_link.so`，已放入 `src/main/resources/native/linux-x86_64/`，SHA256 `34CD89EF360FD7689AAF2B05A0EB9A3F96348F0C683B6FDFC85E6E47726FB69B`；容器内 root `CAP_NET_RAW=true` 运行 `LinuxLinkLoopbackProbe`：`RAW_LOOPBACK_OK` / `VLAN_LOOPBACK_OK`（0x8100 VLAN=100）/ `CONVENIENCE_SEND_OK` / `TIMEOUT_OK` / `PROMISC_TOGGLE_OK` / `CLOSED_REJECT_OK` / `LIVE_LINK_OK`，`PROBE_EXIT=0`）
+- ~~ARP 主机预过滤（`ArpScatterHostPrefilter`，SPI 名 `arp`）：scatter route 的候选筛选~~（2026-12-21，证据：**真机** `192.168.200.200` 的 `CAP_NET_RAW` 容器 + 2 个对端（同在 `172.18.0.0/16`）：`/24` 共 254 个候选，**ARP 预过滤 331ms → 保留 3 台**（网关 `172.18.0.1` + 对端 `.3`/`.4`），第二轮 321ms 稳定；同批全量 TCP 探活 **2421ms**；一致性 `MISSED=0`、`VERDICT=PASS`。单点收发另经 `LinkDiag` 确认：发出 28 字节 ARP request，收到 `op=2` reply 且源 IP/MAC 正确。**真机暴露并修复两个真实缺陷**：① `~0L << (32-prefix)` 未限 32 位，高 32 位带 1 导致所有同段地址判成「不同段」，`selectBinding` 返回 null、预过滤静默降级为 UNKNOWN（实测 6ms 空结果）→ 改为 `0xFFFFFFFFL & (...)`；② 原先用调用方传入的 `localSubnet` 做掩码，`/16` 网卡上跑 `/24` 请求会误判 → 改为一律用**本机网卡自己的前缀**。Windows/macOS 下 `available()=false`，1ms 返回 UNKNOWN，route 继续走纯 TCP）
 
 ## 5. 任务：进行中
 
