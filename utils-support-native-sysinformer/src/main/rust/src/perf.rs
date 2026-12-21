@@ -1,0 +1,473 @@
+//! 主机性能扩展快照（`perf.snapshot` op）——跨平台公共模型与工具。
+//!
+//! # 定位
+//! `HostPerfService`（门户）的「本机三平台」原生采集实现：由 `perf.snapshot` 一次返回与
+//! Java `PerfSnapshotVO` 同名（camelCase）的 JSON，Java 侧直接反序列化即可。
+//!
+//! * Windows → [`crate::perf_platform`]（`perf_windows.rs`）
+//! * Linux   → `perf_linux.rs`（`/proc`、`/sys`，可选 `lsblk`/`smartctl`/`nvidia-smi`）
+//! * macOS   → `perf_macos.rs`（`sysctl`/`vm_stat`/`diskutil`/`ioreg`/… 系统命令）
+//!
+//! # 口径
+//! 与 `LinuxPerfScript` / `win-perf-agent.ps1` 一致：**取不到即 `null`，不填 0 冒充**；
+//! 列表类字段（`coreUsage` / `volumes` / `engines`）无数据时为空数组。
+
+use serde::Serialize;
+use std::process::Command;
+
+/// 主机性能扩展快照（字段与 Java `PerfSnapshotVO` 一一对应）。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PerfSnapshot {
+    pub source: Option<String>,
+    pub collected_at: Option<String>,
+    pub cpu: Option<Cpu>,
+    pub memory: Option<Memory>,
+    pub disks: Vec<Disk>,
+    pub gpus: Vec<Gpu>,
+    pub batteries: Vec<Battery>,
+    pub nets: Vec<Net>,
+}
+
+/// 处理器规格与计数器。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Cpu {
+    pub vendor: Option<String>,
+    pub family: Option<String>,
+    pub model: Option<String>,
+    pub stepping: Option<String>,
+    pub microcode: Option<String>,
+    pub sockets: Option<i64>,
+    pub physical_cores: Option<i64>,
+    pub logical_cores: Option<i64>,
+    pub base_mhz: Option<f64>,
+    pub virtualization: Option<bool>,
+    pub l1_kb: Option<i64>,
+    pub l2_kb: Option<i64>,
+    pub l3_kb: Option<i64>,
+    pub kernel_percent: Option<f64>,
+    pub core_usage: Vec<f64>,
+    pub core_kernel: Vec<f64>,
+    pub temperature_limit_c: Option<f64>,
+    pub current_mhz: Option<f64>,
+    pub avg_freq_mhz: Option<f64>,
+    pub max_freq_mhz: Option<f64>,
+    pub power_w: Option<f64>,
+    pub pl1_w: Option<f64>,
+    pub pl2_w: Option<f64>,
+    pub pl1_time_window_ms: Option<i64>,
+    pub pl2_time_window_ms: Option<i64>,
+    pub tdp_w: Option<f64>,
+    pub core_voltage_v: Option<f64>,
+    pub ring_freq_mhz: Option<f64>,
+    pub ring_max_freq_mhz: Option<f64>,
+    pub ring_min_freq_mhz: Option<f64>,
+    pub ring_ratio: Option<f64>,
+    pub avg_effective_freq_mhz: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub core_temps_c: Vec<f64>,
+    pub instruction_sets: Vec<String>,
+}
+
+/// 内存构成。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Memory {
+    pub total_bytes: Option<i64>,
+    pub visible_bytes: Option<i64>,
+    pub hardware_reserved_bytes: Option<i64>,
+    pub available_bytes: Option<i64>,
+    pub cache_bytes: Option<i64>,
+    pub committed_bytes: Option<i64>,
+    pub commit_limit_bytes: Option<i64>,
+    pub pool_paged_bytes: Option<i64>,
+    pub pool_nonpaged_bytes: Option<i64>,
+    pub modified_bytes: Option<i64>,
+    pub standby_bytes: Option<i64>,
+    pub free_bytes: Option<i64>,
+    pub compressed_bytes: Option<i64>,
+}
+
+/// 物理磁盘。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Disk {
+    pub index: Option<i64>,
+    pub device: Option<String>,
+    pub model: Option<String>,
+    pub firmware: Option<String>,
+    pub serial: Option<String>,
+    pub bus_type: Option<String>,
+    pub media_type: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub health: Option<String>,
+    pub partition_style: Option<String>,
+    pub volumes: Vec<String>,
+    pub active_percent: Option<f64>,
+    pub avg_response_ms: Option<f64>,
+    pub read_kbps: Option<f64>,
+    pub write_kbps: Option<f64>,
+    pub read_total_bytes: Option<i64>,
+    pub write_total_bytes: Option<i64>,
+    pub temperature_c: Option<f64>,
+    pub temperature_max_c: Option<f64>,
+    pub critical_temperature_c: Option<f64>,
+    pub wear_percent: Option<f64>,
+    pub power_on_hours: Option<i64>,
+    pub power_cycles: Option<i64>,
+    pub unsafe_shutdowns: Option<i64>,
+    pub spare_percent: Option<f64>,
+    pub spare_threshold_percent: Option<f64>,
+    pub read_errors_uncorrected: Option<f64>,
+    pub write_errors_uncorrected: Option<f64>,
+    pub media_errors: Option<i64>,
+    pub error_log_entries: Option<i64>,
+    pub controller_busy_minutes: Option<i64>,
+    pub host_read_commands: Option<i64>,
+    pub host_write_commands: Option<i64>,
+    pub data_units_read: Option<i64>,
+    pub data_units_written: Option<i64>,
+    pub sensor1_c: Option<f64>,
+    pub sensor2_c: Option<f64>,
+    pub warning_temp_time_min: Option<i64>,
+    pub critical_temp_time_min: Option<i64>,
+    pub thermal_mgmt_t1_transitions: Option<i64>,
+    pub thermal_mgmt_t2_transitions: Option<i64>,
+    pub thermal_mgmt_t1_time_min: Option<i64>,
+    pub thermal_mgmt_t2_time_min: Option<i64>,
+    pub logical_sector_bytes: Option<i64>,
+    pub physical_sector_bytes: Option<i64>,
+}
+
+/// 显示适配器。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Gpu {
+    pub name: Option<String>,
+    pub vendor: Option<String>,
+    pub driver_version: Option<String>,
+    pub driver_date: Option<String>,
+    pub usage_percent: Option<f64>,
+    pub memory_total: Option<i64>,
+    pub memory_used: Option<i64>,
+    pub shared_used: Option<i64>,
+    pub temperature_c: Option<f64>,
+    pub max_temperature_c: Option<f64>,
+    pub fan_percent: Option<f64>,
+    pub power_w: Option<f64>,
+    pub power_limit_w: Option<f64>,
+    pub core_freq_mhz: Option<f64>,
+    pub max_core_freq_mhz: Option<f64>,
+    pub mem_freq_mhz: Option<f64>,
+    pub max_mem_freq_mhz: Option<f64>,
+    pub direct_x_version: Option<String>,
+    pub engines: Vec<Engine>,
+}
+
+/// GPU 引擎利用率。
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct Engine {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub utilization: Option<f64>,
+}
+
+/// 电池。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Battery {
+    pub name: Option<String>,
+    pub percentage: Option<f64>,
+    pub state: Option<String>,
+    pub voltage_v: Option<f64>,
+    pub full_charge_mah: Option<f64>,
+    pub design_mah: Option<f64>,
+    pub cycle_count: Option<i64>,
+    pub temperature_c: Option<f64>,
+    pub manufacture_date: Option<String>,
+    pub time_to_empty_sec: Option<i64>,
+    pub time_to_full_sec: Option<i64>,
+    pub chemistry: Option<String>,
+    pub manufacturer: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+}
+
+/// 网络接口实时吞吐。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Net {
+    pub name: String,
+    pub rx_kbps: Option<f64>,
+    pub tx_kbps: Option<f64>,
+}
+
+/// 取某条命令的 stdout（仅成功 exit 0 时返回）。
+///
+/// # 参数
+/// * `prog` - 可执行文件名
+/// * `args` - 参数列表
+///
+/// # 返回值
+/// 标准输出文本；命令不存在或失败返回 `None`
+pub(crate) fn cmd_output(prog: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(prog).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// PATH 中是否存在某可执行文件。
+///
+/// # 参数
+/// * `prog` - 可执行文件名（Windows 自动补 `.exe`）
+///
+/// # 返回值
+/// 存在返回 true
+pub(crate) fn which(prog: &str) -> bool {
+    let mut names = vec![prog.to_string()];
+    if cfg!(target_os = "windows") {
+        names.push(format!("{prog}.exe"));
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        for n in &names {
+            if dir.join(n).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 用 sysinfo 两次采样计算每网卡实时吞吐（kbps）。
+///
+/// # 参数
+/// * `window_ms` - 采样窗口（毫秒）
+///
+/// # 返回值
+/// 网卡吞吐列表（按名称排序）
+pub(crate) fn nets_rates(window_ms: u64) -> Vec<Net> {
+    use sysinfo::Networks;
+    let mut nets = Networks::new_with_refreshed_list();
+    if window_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(window_ms));
+    }
+    nets.refresh(true);
+    let secs = (window_ms.max(1) as f64) / 1000.0;
+    let mut out: Vec<Net> = nets
+        .list()
+        .iter()
+        .map(|(name, data)| Net {
+            name: name.clone(),
+            rx_kbps: Some(round2(data.received() as f64 * 8.0 / 1000.0 / secs)),
+            tx_kbps: Some(round2(data.transmitted() as f64 * 8.0 / 1000.0 / secs)),
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// 四舍五入保留两位小数。
+pub(crate) fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// 四舍五入保留一位小数。
+pub(crate) fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn num_of(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_i64().map(|x| x as f64)).or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+fn u64_at(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_u64().map(|x| x as i64)).or_else(|| v.as_f64().map(|x| x as i64))
+}
+
+/// 把 `smartctl -j -a` 的 JSON 合并进磁盘读数（Linux / macOS 共用）。
+///
+/// 只填 JSON 里确实给出的字段，其余保持 `None`；NVMe 健康日志与 ATA SMART 属性表都处理。
+pub(crate) fn apply_smart_json(d: &mut Disk, root: &serde_json::Value) {
+    if let Some(v) = root.get("model_name").and_then(|x| x.as_str()) {
+        if d.model.is_none() && !v.trim().is_empty() {
+            d.model = Some(v.trim().to_string());
+        }
+    }
+    if let Some(v) = root.get("serial_number").and_then(|x| x.as_str()) {
+        if d.serial.is_none() && !v.trim().is_empty() {
+            d.serial = Some(v.trim().to_string());
+        }
+    }
+    if let Some(v) = root.get("firmware_version").and_then(|x| x.as_str()) {
+        if d.firmware.is_none() && !v.trim().is_empty() {
+            d.firmware = Some(v.trim().to_string());
+        }
+    }
+    if d.size_bytes.is_none() {
+        if let Some(v) = root.pointer("/user_capacity/bytes").and_then(u64_at) {
+            d.size_bytes = Some(v);
+        }
+    }
+    if let Some(v) = root.pointer("/smart_status/passed").and_then(|x| x.as_bool()) {
+        d.health = Some(if v { "Healthy".to_string() } else { "Unhealthy".to_string() });
+    }
+    if let Some(v) = root.pointer("/temperature/current").and_then(num_of) {
+        d.temperature_c = Some(v);
+    }
+    if let Some(v) = root.get("power_cycle_count").and_then(u64_at) {
+        d.power_cycles = Some(v);
+    }
+    if let Some(v) = root.pointer("/power_on_time/hours").and_then(u64_at) {
+        d.power_on_hours = Some(v);
+    }
+    if let Some(v) = root.get("logical_block_size").and_then(u64_at) {
+        if v > 0 {
+            d.logical_sector_bytes = Some(v);
+        }
+    }
+    if let Some(v) = root.get("physical_block_size").and_then(u64_at) {
+        if v > 0 {
+            d.physical_sector_bytes = Some(v);
+        }
+    }
+    if let Some(v) = root.get("rotation_rate").and_then(u64_at) {
+        if d.media_type.is_none() {
+            d.media_type = Some(if v == 0 { "SSD".to_string() } else { "HDD".to_string() });
+        }
+    }
+    // NVMe 健康日志
+    if let Some(log) = root.get("nvme_smart_health_information_log") {
+        if let Some(v) = log.get("temperature").and_then(num_of) {
+            let c = if v > 200.0 { v - 273.15 } else { v };
+            d.temperature_c = Some(round1(c));
+        }
+        if let Some(v) = log.get("available_spare").and_then(num_of) {
+            d.spare_percent = Some(v);
+        }
+        if let Some(v) = log.get("available_spare_threshold").and_then(num_of) {
+            d.spare_threshold_percent = Some(v);
+        }
+        if let Some(v) = log.get("percentage_used").and_then(num_of) {
+            d.wear_percent = Some(v);
+        }
+        if let Some(v) = log.get("data_units_read").and_then(u64_at) {
+            d.data_units_read = Some(v);
+        }
+        if let Some(v) = log.get("data_units_written").and_then(u64_at) {
+            d.data_units_written = Some(v);
+        }
+        if let Some(v) = log.get("host_read_commands").and_then(u64_at) {
+            d.host_read_commands = Some(v);
+        }
+        if let Some(v) = log.get("host_write_commands").and_then(u64_at) {
+            d.host_write_commands = Some(v);
+        }
+        if let Some(v) = log.get("controller_busy_time").and_then(u64_at) {
+            d.controller_busy_minutes = Some(v);
+        }
+        if let Some(v) = log.get("power_cycles").and_then(u64_at) {
+            d.power_cycles = Some(v);
+        }
+        if let Some(v) = log.get("power_on_hours").and_then(u64_at) {
+            d.power_on_hours = Some(v);
+        }
+        if let Some(v) = log.get("unsafe_shutdowns").and_then(u64_at) {
+            d.unsafe_shutdowns = Some(v);
+        }
+        if let Some(v) = log.get("media_errors").and_then(u64_at) {
+            d.media_errors = Some(v);
+        }
+        if let Some(v) = log.get("num_err_log_entries").and_then(u64_at) {
+            d.error_log_entries = Some(v);
+        }
+        if let Some(v) = log.get("warning_temp_time").and_then(u64_at) {
+            d.warning_temp_time_min = Some(v);
+        }
+        if let Some(v) = log.get("critical_comp_time").and_then(u64_at) {
+            d.critical_temp_time_min = Some(v);
+        }
+        if let Some(v) = log.get("temp_sensor_1").and_then(num_of) {
+            if v > 0.0 {
+                d.sensor1_c = Some(round1(if v > 200.0 { v - 273.15 } else { v }));
+            }
+        }
+        if let Some(v) = log.get("temp_sensor_2").and_then(num_of) {
+            if v > 0.0 {
+                d.sensor2_c = Some(round1(if v > 200.0 { v - 273.15 } else { v }));
+            }
+        }
+        if let Some(v) = log.get("thermal_mgmt_t1_transitions").and_then(u64_at) {
+            d.thermal_mgmt_t1_transitions = Some(v);
+        }
+        if let Some(v) = log.get("thermal_mgmt_t2_transitions").and_then(u64_at) {
+            d.thermal_mgmt_t2_transitions = Some(v);
+        }
+        if let Some(v) = log.get("thermal_mgmt_t1_total_time").and_then(u64_at) {
+            d.thermal_mgmt_t1_time_min = Some(v);
+        }
+        if let Some(v) = log.get("thermal_mgmt_t2_total_time").and_then(u64_at) {
+            d.thermal_mgmt_t2_time_min = Some(v);
+        }
+    }
+    // ATA SMART 属性表（仅 NVMe 未给出的项）
+    if d.temperature_c.is_none() || d.power_on_hours.is_none() || d.power_cycles.is_none() {
+        if let Some(table) = root.pointer("/ata_smart_attributes/table").and_then(|x| x.as_array()) {
+            for item in table {
+                let Some(id) = item.get("id").and_then(u64_at) else {
+                    continue;
+                };
+                let raw = item.pointer("/raw/value").and_then(u64_at);
+                match id {
+                    // 5 Reallocated_Sector_Ct / 197 Current_Pending_Sector / 198 Offline_Uncorrectable
+                    5 | 197 | 198 => {
+                        if let Some(v) = raw {
+                            let cur = d.read_errors_uncorrected.unwrap_or(0.0) + v as f64;
+                            d.read_errors_uncorrected = Some(cur);
+                        }
+                    }
+                    9 => {
+                        if d.power_on_hours.is_none() {
+                            if let Some(v) = raw {
+                                d.power_on_hours = Some(v);
+                            }
+                        }
+                    }
+                    12 => {
+                        if d.power_cycles.is_none() {
+                            if let Some(v) = raw {
+                                d.power_cycles = Some(v);
+                            }
+                        }
+                    }
+                    177 | 231 => {
+                        if d.wear_percent.is_none() {
+                            if let Some(v) = item.get("value").and_then(u64_at) {
+                                d.wear_percent = Some((100 - v.clamp(0, 100)) as f64);
+                            }
+                        }
+                    }
+                    194 | 190 => {
+                        if d.temperature_c.is_none() {
+                            if let Some(v) = raw {
+                                d.temperature_c = Some((v & 0xFF) as f64);
+                            }
+                        }
+                    }
+                    187 | 188 => {
+                        if let Some(v) = raw {
+                            let cur = d.write_errors_uncorrected.unwrap_or(0.0) + v as f64;
+                            d.write_errors_uncorrected = Some(cur);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
