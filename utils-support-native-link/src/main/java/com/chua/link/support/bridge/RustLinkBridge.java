@@ -103,6 +103,30 @@ public final class RustLinkBridge {
     public static native String getVersion();
 
     /**
+     * 当前平台是否支持「低成本读取邻居表」。
+     *
+     * <p>与 {@link #isSupported()} 不同：链路层原始帧只在 Linux 可用，
+     * 而邻居表读取在 Linux（{@code /proc/net/arp}）与 Windows（{@code GetIpNetTable}）
+     * 都可用。scatter 的 ARP 预过滤只依赖后者，因此 Windows 上也能生效。</p>
+     *
+     * @return true 表示可用
+     */
+    public static native boolean neighborSupported();
+
+    /**
+     * 触发 ARP 解析并返回邻居表中已确认存在的主机。
+     *
+     * <p>实现会先对 {@code triggerJson} 中的每个地址发一个 UDP 包触发 L2 地址解析，
+     * 等待 {@code waitMs} 后读取邻居表；只返回「有真实 MAC」的条目——
+     * 触发过程写入的 incomplete 条目（MAC 全零）不算主机存在。</p>
+     *
+     * @param triggerJson 需要主动探测的地址（JSON 数组）
+     * @param waitMs      触发后等待邻居表回填的毫秒数
+     * @return JSON 数组 {@code [{"ip","mac"}]}；空数组表示无法判断
+     */
+    public static native String neighborProbe(String triggerJson, int waitMs);
+
+    /**
      * 打开绑定到指定网卡的链路层原始 socket。
      *
      * @param interfaceName 网卡名称
