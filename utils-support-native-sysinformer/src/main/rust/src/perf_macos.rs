@@ -118,14 +118,6 @@ fn vm_stats() -> Option<libc::vm_statistics64_data_t> {
     }
 }
 
-/// 十进制文本 → 十六进制文本（`0x` 前缀）。
-fn hex_text(s: &str) -> String {
-    match s.trim().parse::<u64>() {
-        Ok(n) => format!("0x{n:X}"),
-        Err(_) => s.trim().to_string(),
-    }
-}
-
 /// 把 `2048.00M` / `1.50G` / `512K` 这类容量文本转成字节。
 fn size_text_bytes(s: &str) -> Option<u64> {
     let t = s.trim().trim_end_matches('.').trim();
@@ -164,15 +156,13 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
             .map(|_| "Apple".to_string())
     });
     cpu.vendor = vendor;
-    if let Some(f) = sysctl("machdep.cpu.family") {
-        cpu.family = Some(hex_text(&f));
-    }
-    if let Some(m) = sysctl("machdep.cpu.model") {
-        cpu.model = Some(hex_text(&m));
-    }
-    cpu.stepping = sysctl("machdep.cpu.stepping");
+    // machdep.cpu.family / model / stepping / microcode_version 是整型 sysctl（4 字节二进制），
+    // 必须按数值读取再格式化；按字符串读会把二进制字节当文本（CI 实测 Intel runner 得到乱码）。
+    cpu.family = sysctl_u64("machdep.cpu.family").map(|v| format!("0x{v:X}"));
+    cpu.model = sysctl_u64("machdep.cpu.model").map(|v| format!("0x{v:X}"));
+    cpu.stepping = sysctl_u64("machdep.cpu.stepping").map(|v| v.to_string());
     // 微码：Intel Mac 的 sysctl 可能不暴露该键，取不到保持 None
-    cpu.microcode = sysctl("machdep.cpu.microcode_version").map(|v| hex_text(&v));
+    cpu.microcode = sysctl_u64("machdep.cpu.microcode_version").map(|v| format!("0x{v:X}"));
     cpu.sockets = Some(sysctl_u64("hw.packages").unwrap_or(1) as i64);
     cpu.physical_cores = sysctl_u64("hw.physicalcpu").map(|v| v as i64);
     cpu.logical_cores = sysctl_u64("hw.logicalcpu").map(|v| v as i64);
@@ -188,8 +178,8 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
     }
     cpu.l2_kb = sysctl_u64("hw.l2cachesize").filter(|v| *v > 0).map(|v| (v / 1024) as i64);
     cpu.l3_kb = sysctl_u64("hw.l3cachesize").filter(|v| *v > 0).map(|v| (v / 1024) as i64);
-    cpu.virtualization = sysctl("kern.hv_support").map(|v| v == "1");
-    // 指令集特性（Intel: machdep.cpu.features / leaf7_features；Apple Silicon 可能缺省）
+    cpu.virtualization = sysctl_u64("kern.hv_support").map(|v| v != 0);
+    // 指令集特性（Intel: machdep.cpu.features / leaf7_features；Apple Silicon 无这两个 x86 键）
     let mut sets: Vec<String> = Vec::new();
     for key in ["machdep.cpu.features", "machdep.cpu.leaf7_features"] {
         if let Some(v) = sysctl(key) {
@@ -199,6 +189,46 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
                     sets.push(name);
                 }
             }
+        }
+    }
+    // Apple Silicon：用 hw.optional.* 布尔键补齐特性/指令集（键不存在时自动跳过）
+    for (key, name) in [
+        ("hw.optional.floatingpoint", "floatingpoint"),
+        ("hw.optional.neon", "neon"),
+        ("hw.optional.neon_hpfp", "neon_hpfp"),
+        ("hw.optional.neon_fp16", "neon_fp16"),
+        ("hw.optional.arm64", "arm64"),
+        ("hw.optional.armv8_crc32", "crc32"),
+        ("hw.optional.armv8_crypto", "crypto"),
+        ("hw.optional.armv8_gpi", "gpi"),
+        ("hw.optional.armv8_1_atomics", "atomics"),
+        ("hw.optional.armv8_2_fhm", "fhm"),
+        ("hw.optional.armv8_2_sha512", "sha512"),
+        ("hw.optional.armv8_2_sha3", "sha3"),
+        ("hw.optional.armv8_2_crc32", "crc32_armv82"),
+        ("hw.optional.armv8_2_dotprod", "dotprod"),
+        ("hw.optional.armv8_2_fp16", "fp16"),
+        ("hw.optional.arm.FEAT_AES", "feat_aes"),
+        ("hw.optional.arm.FEAT_SHA1", "feat_sha1"),
+        ("hw.optional.arm.FEAT_SHA256", "feat_sha256"),
+        ("hw.optional.arm.FEAT_SHA512", "feat_sha512"),
+        ("hw.optional.arm.FEAT_SHA3", "feat_sha3"),
+        ("hw.optional.arm.FEAT_CRC32", "feat_crc32"),
+        ("hw.optional.arm.FEAT_PMULL", "feat_pmull"),
+        ("hw.optional.arm.FEAT_LSE", "feat_lse"),
+        ("hw.optional.arm.FEAT_DotProd", "feat_dotprod"),
+        ("hw.optional.arm.FEAT_FHM", "feat_fhm"),
+        ("hw.optional.arm.FEAT_FP16", "feat_fp16"),
+        ("hw.optional.arm.FEAT_DPB", "feat_dpb"),
+        ("hw.optional.arm.FEAT_LRCPC", "feat_lrcpc"),
+        ("hw.optional.arm.FEAT_FlagM", "feat_flagm"),
+        ("hw.optional.arm.FEAT_MTE", "feat_mte"),
+        ("hw.optional.arm.FEAT_JSCVT", "feat_jscvt"),
+        ("hw.optional.arm.FEAT_FRINTTS", "feat_frintts"),
+        ("hw.optional.arm.FEAT_SB", "feat_sb"),
+    ] {
+        if sysctl_u64(key).map(|v| v != 0).unwrap_or(false) && !sets.iter().any(|x| x == name) {
+            sets.push(name.to_string());
         }
     }
     cpu.instruction_sets = sets;
@@ -386,7 +416,11 @@ fn diskutil_list() -> Vec<RawDisk> {
         let mut stores = Vec::new();
         if let Some(arr) = d.get("APFSPhysicalStores").and_then(|v| v.as_array()) {
             for st in arr {
-                if let Some(sd) = st.as_dictionary() {
+                // 新版本 diskutil 的 APFSPhysicalStores 项可能是 {APFSPhysicalStore = "disk0s2"} 字典，
+                // 也可能是纯字符串 "disk0s2"，两种都要认（CI darwin runner 实测曾因只认字典丢掉整盘挂载点）。
+                if let Some(s) = st.as_string() {
+                    stores.push(s.to_string());
+                } else if let Some(sd) = st.as_dictionary() {
                     if let Some(s) = dict_str(sd, "APFSPhysicalStore") {
                         stores.push(s);
                     }
@@ -492,10 +526,19 @@ fn fill_disks(snap: &mut PerfSnapshot) {
             continue;
         };
         let bus_raw = dict_str(info, "BusProtocol");
+        let media_name = dict_str(info, "MediaName").unwrap_or_default();
+        let dev_model = dict_str(info, "DeviceModel").unwrap_or_default();
+        // 跳过合成 APFS 盘（AppleAPFSMedia）与磁盘映像（Disk Image / DMG）——它们不是物理盘
+        if media_name.contains("AppleAPFSMedia") || dev_model.contains("AppleAPFSMedia") {
+            continue;
+        }
+        if bus_raw.as_deref().map(|b| b.eq_ignore_ascii_case("Disk Image")).unwrap_or(false) {
+            continue;
+        }
         // 跳过 DMG / 虚拟盘
         if bus_raw.as_deref().map(|b| b.eq_ignore_ascii_case("Virtual")).unwrap_or(false)
-            && dict_str(info, "MediaName").is_none()
-            && dict_str(info, "DeviceModel").is_none()
+            && media_name.is_empty()
+            && dev_model.is_empty()
         {
             continue;
         }

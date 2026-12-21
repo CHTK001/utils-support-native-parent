@@ -555,9 +555,7 @@ fn infer_bus(name: &str, real: &str) -> Option<String> {
 }
 
 /// 读块设备前 1024 字节判定分区表类型：GPT（LBA1 的 `EFI PART` 签名）或 MBR（0x55AA）。
-///
-/// 直接读设备节点，不再调用 `lsblk`；非 root 无读权限或非分区盘返回 `None`。
-fn partition_style_of(bn: &str) -> Option<String> {
+fn read_partition_signature(bn: &str) -> Option<String> {
     use std::io::Read;
     let mut f = fs::File::open(format!("/dev/{bn}")).ok()?;
     let mut buf = [0u8; 1024];
@@ -574,6 +572,28 @@ fn partition_style_of(bn: &str) -> Option<String> {
     }
     if n >= 512 && buf[510] == 0x55 && buf[511] == 0xAA {
         return Some("MBR".to_string());
+    }
+    None
+}
+
+/// 分区表类型：优先直读设备首扇区（root/有权限时），无权限时读 udev 数据库
+/// `/run/udev/data/b<major>:<minor>` 的 `E:ID_PART_TABLE_TYPE`（默认 0444 可读，`gpt`/`dos`）。
+/// 全程文件读取，不再调用 `lsblk`。
+fn partition_style_of(bn: &str) -> Option<String> {
+    if let Some(style) = read_partition_signature(bn) {
+        return Some(style);
+    }
+    let dev = read_trim(Path::new(&format!("/sys/block/{bn}/dev")))?;
+    let text = fs::read_to_string(format!("/run/udev/data/b{dev}")).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("E:ID_PART_TABLE_TYPE=") {
+            let v = v.trim().to_ascii_uppercase();
+            return match v.as_str() {
+                "" => None,
+                "DOS" => Some("MBR".to_string()),
+                other => Some(other.to_string()),
+            };
+        }
     }
     None
 }
