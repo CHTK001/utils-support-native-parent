@@ -18,7 +18,9 @@
 ## 平台
 
 - **Linux**：Rust `rust_link` 使用 `AF_PACKET` + `SOCK_RAW` 绑定网卡收发完整以太网帧；需要 `root` 或 `CAP_NET_RAW`。接收用 `poll + recvmsg` 启用 `PACKET_AUXDATA`，可还原内核剥离的 802.1Q/802.1ad VLAN 标签（实测 0x8100 VLAN=100 PCP=3 回环通过）。`librust_link.so` 已入库 `src/main/resources/native/linux-x86_64/`。
-- **Windows / macOS**：`LinkSocket.isAvailable()` 为 `false`，`LinkSocket.open(...)` 抛出可读 `IOException`（原始链路层帧需要 Npcap/BPF 与提权，本模块不伪造）；`LinkAddress` / `LinkFrame` / `LinkVlanTag` / `LinkDevice` 等纯 Java 对象仍全平台可用。
+- **Windows / macOS**：原始链路层帧不可用——`LinkSocket.isAvailable()` 为 `false`，`LinkSocket.open(...)` 抛出可读 `IOException`（需要 Npcap/BPF 与提权，本模块不伪造）；`LinkAddress` / `LinkFrame` / `LinkVlanTag` / `LinkDevice` 等纯 Java 对象仍全平台可用。
+- **Windows 邻居表（ARP 预过滤）**：`RustLinkBridge.neighborSupported()` 为 `true`。实现为「UDP 对候选地址各发一包触发 ARP 解析 → 读 `GetIpNetTable`」，只保留有真实 MAC 的条目，并把本机地址视为恒存在（邻居表不记录自身）。本机 Windows 实测 `/24` 保留 104/254 候选、`MISSED=0`。`rust_link.dll` 已入库 `src/main/resources/native/windows-x86_64/`。
+- **macOS 邻居表**：尚未实现（需 `sysctl(NET_RT_FLAGS)` + sockaddr 解析），`neighborSupported()` 为 `false`，预过滤按 fail-open 处理。
 
 ## 示例
 
@@ -56,6 +58,8 @@ cd src/main/rust
 cargo build --release
 # 在 Linux/容器（如 192.168.200.200 的 mvn-build）构建，将 target/release/librust_link.so 放回 resources；Windows 构建只得到 unsupported stub
 ```
+
+GitHub Actions：`.github/workflows/native-link.yml` 在 `ubuntu-22.04` 上构建 `linux-x86_64`，并用 `aarch64-linux-gnu-gcc` 交叉编译 `linux-aarch64`；校验 ELF 架构与 7 个 JNI 导出符号，在 x86_64 腿以 root/CAP_NET_RAW 运行 `src/smoke/java/.../RustLinkBridge.java` 的原始帧 + 802.1Q VLAN 回环冒烟，成功后产物可回填到 `build/link-native-artifacts` 分支。
 
 ## 边界
 
