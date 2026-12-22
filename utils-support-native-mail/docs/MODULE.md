@@ -1,4 +1,4 @@
-模块：utils-support-native-mail｜仓库：utils-support-native-parent｜路径：utils-support-native-parent/utils-support-native-mail｜构建：pom.xml｜最后更新：2026-12-21
+模块：utils-support-native-mail｜仓库：utils-support-native-parent｜路径：utils-support-native-parent/utils-support-native-mail｜构建：pom.xml｜最后更新：2026-12-22
 
 ## 1. 模块说明
 
