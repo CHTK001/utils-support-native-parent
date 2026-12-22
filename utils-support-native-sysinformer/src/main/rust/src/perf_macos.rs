@@ -486,9 +486,6 @@ fn fill_batteries(snap: &mut PerfSnapshot) {
 /// IOKit / DiskArbitration / POSIX 直调，网卡走 sysinfo 采样（各含 450ms 窗口），
 /// 互相重叠，总耗时约等于最慢一段而非相加。
 pub(crate) fn collect() -> Result<PerfSnapshot, String> {
-    if std::env::var_os("SYSINFORMER_PERF_DEBUG").is_some() {
-        eprintln!("{}", crate::perf_macos_iokit::debug_dump());
-    }
     let (cpu, memory, disks, gpus, batteries, nets) = std::thread::scope(|s| {
         let t_cpu = s.spawn(|| {
             let mut x = PerfSnapshot::default();

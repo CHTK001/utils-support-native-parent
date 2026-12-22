@@ -38,23 +38,15 @@ extern "C" {
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFNumberGetTypeID() -> CFTypeID;
     fn CFBooleanGetTypeID() -> CFTypeID;
-    fn CFArrayGetTypeID() -> CFTypeID;
     fn CFDictionaryGetTypeID() -> CFTypeID;
-    fn CFDataGetTypeID() -> CFTypeID;
     fn CFURLGetTypeID() -> CFTypeID;
     fn CFStringCreateWithCString(alloc: CFAllocatorRef, c_str: *const c_char, encoding: u32) -> CFTypeRef;
     fn CFStringGetLength(the_string: CFTypeRef) -> CFIndex;
     fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
     fn CFStringGetCString(the_string: CFTypeRef, buffer: *mut c_char, buffer_size: CFIndex, encoding: u32) -> u8;
-    fn CFArrayGetCount(the_array: CFTypeRef) -> CFIndex;
-    fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> CFTypeRef;
     fn CFDictionaryGetValue(the_dict: CFTypeRef, key: *const c_void) -> CFTypeRef;
-    fn CFDictionaryGetCount(the_dict: CFTypeRef) -> CFIndex;
-    fn CFDictionaryGetKeysAndValues(the_dict: CFTypeRef, keys: *mut CFTypeRef, values: *mut CFTypeRef);
     fn CFNumberGetValue(number: CFTypeRef, the_type: CFIndex, value_ptr: *mut c_void) -> u8;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
-    fn CFDataGetLength(the_data: CFTypeRef) -> CFIndex;
-    fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
     fn CFURLCopyFileSystemPath(an_url: CFTypeRef, path_style: CFIndex) -> CFTypeRef;
 }
 
@@ -118,13 +110,6 @@ impl Drop for Cf {
             unsafe { CFRelease(self.0) };
         }
     }
-}
-
-fn cf_type_is(v: CFTypeRef, want: unsafe extern "C" fn() -> CFTypeID) -> bool {
-    if v.is_null() {
-        return false;
-    }
-    unsafe { CFGetTypeID(v) == want() }
 }
 
 fn cf_string_of(v: CFTypeRef) -> Option<String> {
@@ -275,23 +260,6 @@ pub(crate) fn dict_f64(dict: CFTypeRef, key: &str) -> Option<f64> {
 
 pub(crate) fn dict_bool(dict: CFTypeRef, key: &str) -> Option<bool> {
     cf_bool(dict_get(dict, key))
-}
-
-/// 字典全部键值（借用）。
-fn dict_entries(dict: CFTypeRef) -> Vec<(CFTypeRef, CFTypeRef)> {
-    if !cf_type_is(dict, CFDictionaryGetTypeID) {
-        return Vec::new();
-    }
-    unsafe {
-        let n = CFDictionaryGetCount(dict);
-        if n <= 0 {
-            return Vec::new();
-        }
-        let mut keys: Vec<CFTypeRef> = vec![ptr::null(); n as usize];
-        let mut vals: Vec<CFTypeRef> = vec![ptr::null(); n as usize];
-        CFDictionaryGetKeysAndValues(dict, keys.as_mut_ptr(), vals.as_mut_ptr());
-        keys.into_iter().zip(vals.into_iter()).collect()
-    }
 }
 
 /* ==================== IOKit 对象封装 ==================== */
@@ -921,222 +889,4 @@ pub(crate) fn batteries() -> Vec<BatteryInfo> {
 
 fn dict_i64_signed(dict: CFTypeRef, key: &str) -> Option<i64> {
     cf_i64(dict_get(dict, key))
-}
-
-/* ==================== 调试输出（SYSINFORMER_PERF_DEBUG=1 时由 collect 打印） ==================== */
-
-fn dump_val(v: CFTypeRef, depth: usize) -> String {
-    if v.is_null() {
-        return "null".into();
-    }
-    unsafe {
-        let tid = CFGetTypeID(v);
-        if tid == CFStringGetTypeID() {
-            return format!("\"{}\"", cf_string_of(v).unwrap_or_default());
-        }
-        if tid == CFURLGetTypeID() {
-            return format!("url({})", cf_str(v).unwrap_or_default());
-        }
-        if tid == CFBooleanGetTypeID() {
-            return (CFBooleanGetValue(v) != 0).to_string();
-        }
-        if tid == CFNumberGetTypeID() {
-            if let Some(i) = cf_i64(v) {
-                return i.to_string();
-            }
-            return cf_f64(v).map(|f| f.to_string()).unwrap_or_default();
-        }
-        if tid == CFDataGetTypeID() {
-            let len = CFDataGetLength(v).max(0) as usize;
-            if len == 0 {
-                return "<data 0>".into();
-            }
-            if len <= 24 {
-                let p = CFDataGetBytePtr(v);
-                let bytes = std::slice::from_raw_parts(p, len);
-                let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                let ascii: String = bytes.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
-                return format!("<data {len}: {ascii} / {}>", hex.join(""));
-            }
-            return format!("<data {len} bytes>");
-        }
-        if tid == CFArrayGetTypeID() {
-            if depth == 0 {
-                return format!("<array {}>", CFArrayGetCount(v));
-            }
-            let n = CFArrayGetCount(v).max(0) as usize;
-            let items: Vec<String> = (0..n.min(12)).map(|i| dump_val(CFArrayGetValueAtIndex(v, i as CFIndex), depth - 1)).collect();
-            return format!("[{}]", items.join(", "));
-        }
-        if tid == CFDictionaryGetTypeID() {
-            if depth == 0 {
-                return format!("<dict {}>", CFDictionaryGetCount(v));
-            }
-            let mut parts: Vec<String> = Vec::new();
-            for (k, val) in dict_entries(v) {
-                let ks = cf_string_of(k).unwrap_or_else(|| "<non-string-key>".to_string());
-                parts.push(format!("{ks}={}", dump_val(val, depth - 1)));
-            }
-            parts.sort();
-            return format!("{{{}}}", parts.join(", "));
-        }
-        "<other>".into()
-    }
-}
-
-fn dump_props(label: &str, entry: &IoObj, out: &mut String) {
-    out.push_str(&format!("[{label}] class={} regName={}\n", entry.class_name(), entry.reg_name()));
-    let Some(p) = entry.props() else {
-        out.push_str("  <no props>\n");
-        return;
-    };
-    let mut entries = dict_entries(p.p());
-    entries.sort_by_key(|(k, _)| cf_string_of(*k).unwrap_or_default());
-    for (k, v) in entries {
-        let ks = cf_string_of(k).unwrap_or_else(|| "<non-string-key>".into());
-        let vs = dump_val(v, 2);
-        if vs.starts_with("<array") || vs.starts_with("<dict") || vs.starts_with("<data") || vs.len() <= 220 {
-            out.push_str(&format!("    {ks} = {vs}\n"));
-        } else {
-            out.push_str(&format!("    {ks} = {}...\n", &vs[..220]));
-        }
-    }
-}
-
-/// 调试转储：`SYSINFORMER_PERF_DEBUG=1` 时输出 IOKit/DA 原始结构，供无 macOS 真机时定位字段。
-pub(crate) fn debug_dump() -> String {
-    let mut out = String::new();
-    out.push_str("=== iokit debug: IOBlockStorageDriver ===\n");
-    let drvs = matching("IOBlockStorageDriver");
-    out.push_str(&format!("IOBlockStorageDriver count={}\n", drvs.len()));
-    for d in &drvs {
-        out.push_str(&format!("driver chain: {}\n", {
-            let mut names = vec![format!("{}:{}", d.class_name(), d.reg_name())];
-            let mut cur = d.parent();
-            for _ in 0..4 {
-                let Some(n) = cur.as_ref() else { break };
-                names.push(format!("{}:{}", n.class_name(), n.reg_name()));
-                cur = n.parent();
-            }
-            names.join(" <- ")
-        }));
-        let kids = d.children();
-        out.push_str(&format!("  children={}\n", kids.len()));
-        for k in &kids {
-            if k.conforms("IOMedia") {
-                dump_props("child IOMedia", k, &mut out);
-            } else {
-                out.push_str(&format!("  child class={} regName={}\n", k.class_name(), k.reg_name()));
-            }
-        }
-        if let Some(p) = d.props() {
-            let st = dict_get(p.p(), "Statistics");
-            out.push_str(&format!("  Statistics = {}\n", dump_val(st, 2)));
-        }
-        // 设备/驱动祖先：打印类名、Device Characteristics 字典与含 Solid/Medium/Protocol 的键
-        let mut cur = d.parent();
-        for depth in 0..5 {
-            let Some(node) = cur.as_ref() else { break };
-            out.push_str(&format!("  ancestor[{depth}] class={} regName={}\n", node.class_name(), node.reg_name()));
-            if let Some(ap) = node.props() {
-                for (k, v) in dict_entries(ap.p()) {
-                    let key = cf_string_of(k).unwrap_or_default();
-                    let lk = key.to_ascii_lowercase();
-                    if lk == "device characteristics" {
-                        out.push_str(&format!("      {key} = {}\n", dump_val(v, 3)));
-                    } else if lk.contains("solid") || lk.contains("medium") || lk.contains("protocol") || lk.contains("rotational") {
-                        out.push_str(&format!("      {key} = {}\n", dump_val(v, 2)));
-                    }
-                }
-            }
-            cur = node.parent();
-        }
-    }
-    out.push_str("\n=== iokit debug: DA description ===\n");
-    if let Some(session) = DaSession::new() {
-        for d in &drvs {
-            for k in d.children() {
-                if !k.conforms("IOMedia") {
-                    continue;
-                }
-                if let Some(p) = k.props() {
-                    if dict_bool(p.p(), "Whole") == Some(true) {
-                        if let Some(bsd) = dict_str(p.p(), "BSD Name") {
-                            match session.description(&bsd) {
-                                Some(desc) => {
-                                    out.push_str(&format!("DA[{bsd}] = {}\n", dump_val(desc.p(), 2)));
-                                }
-                                None => out.push_str(&format!("DA[{bsd}] = <none>\n")),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out.push_str("\n=== iokit debug: mount_table -> physical disk ===\n");
-        let media = matching("IOMedia");
-        let mut by_bsd: HashMap<String, &IoObj> = HashMap::new();
-        for m in &media {
-            if let Some(p) = m.props() {
-                if let Some(b) = dict_str(p.p(), "BSD Name") {
-                    by_bsd.entry(b).or_insert(m);
-                }
-            }
-        }
-        for (bsd, mount) in mount_table() {
-            let direct = by_bsd.get(&bsd).map(|m| physical_whole_of(m));
-            out.push_str(&format!("mount {bsd} -> {mount}  inIOMedia={} physical={:?}\n", by_bsd.contains_key(&bsd), direct));
-        }
-    }
-    out.push_str("\n=== iokit debug: IOMedia count ===\n");
-    for m in &matching("IOMedia") {
-        if let Some(p) = m.props() {
-            let bsd = dict_str(p.p(), "BSD Name");
-            let whole = dict_bool(p.p(), "Whole");
-            if whole == Some(true) {
-                out.push_str(&format!(
-                    "IOMedia bsd={:?} class={} conformsAppleAPFSMedia={} props[Whole={:?} Leaf={:?} Size={:?} PreferredBlockSize={:?} PhysicalBlockSize={:?} Content={:?}]\n",
-                    bsd,
-                    m.class_name(),
-                    m.conforms("AppleAPFSMedia"),
-                    whole,
-                    dict_bool(p.p(), "Leaf"),
-                    dict_u64(p.p(), "Size"),
-                    dict_u64(p.p(), "Preferred Block Size"),
-                    dict_u64(p.p(), "Physical Block Size"),
-                    dict_str(p.p(), "Content"),
-                ));
-            }
-        }
-    }
-    out.push_str("\n=== iokit debug: IOAccelerator ===\n");
-    let accs = matching("IOAccelerator");
-    out.push_str(&format!("IOAccelerator count={}\n", accs.len()));
-    for a in &accs {
-        dump_props("IOAccelerator", a, &mut out);
-        if let Some(par) = a.parent() {
-            dump_props("  parent", &par, &mut out);
-        }
-    }
-    out.push_str("\n=== iokit debug: IOPCIDevice (display class) ===\n");
-    for pc in matching("IOPCIDevice") {
-        let Some(p) = pc.props() else { continue };
-        let class_code = dict_u64(p.p(), "class-code");
-        let is_display = class_code.map(|c| ((c >> 16) & 0xff) == 0x03).unwrap_or(false) || p.p().is_null();
-        if is_display || dict_str(p.p(), "model").is_some() || dict_str(p.p(), "IOName").is_some() {
-            let keys = ["model", "IOName", "vendor-id", "device-id", "class-code", "name", "VRAM,totalMB", "IOGLBundleName"];
-            let vals: Vec<String> = keys
-                .iter()
-                .map(|k| format!("{k}={}", dump_val(dict_get(p.p(), k), 1)))
-                .collect();
-            out.push_str(&format!("[IOPCIDevice {}] {}\n", pc.reg_name(), vals.join(" ")));
-        }
-    }
-    out.push_str("\n=== iokit debug: AppleSmartBattery ===\n");
-    let bats = matching("AppleSmartBattery");
-    out.push_str(&format!("AppleSmartBattery count={}\n", bats.len()));
-    for b in &bats {
-        dump_props("AppleSmartBattery", b, &mut out);
-    }
-    out
 }
