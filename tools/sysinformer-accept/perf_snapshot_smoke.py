@@ -154,6 +154,31 @@ def main():
             fail("disk[0].volumes 为空（首盘至少应有一个挂载点/盘符）")
         else:
             ok(f"disk[0].volumes = {first.get('volumes')}")
+        # NVMe SMART 合理性：仅在字段非 null 时校验（VM/无 SMART 盘不报，避免误杀；
+        # 真实 NVMe 盘或 root Linux 填充后即可捕捉越界/垃圾值，保护 perf.rs::apply_nvme_* 解析）
+        nvme_checked = 0
+        for dk in disks:
+            if dk.get("busType") != "NVMe":
+                continue
+            for key, lo, hi in (
+                ("temperatureC", -20.0, 150.0), ("temperatureMaxC", -20.0, 150.0),
+                ("criticalTemperatureC", -20.0, 200.0),
+                ("sensor1C", -20.0, 150.0), ("sensor2C", -20.0, 150.0),
+                ("wearPercent", 0.0, 255.0),
+                ("sparePercent", 0.0, 100.0), ("spareThresholdPercent", 0.0, 100.0),
+            ):
+                val = dk.get(key)
+                if val is not None and not (lo <= float(val) <= hi):
+                    fail(f"{dk.get('device')} NVMe {key} 越界: {val!r} 不在 [{lo},{hi}]")
+            for key in ("powerOnHours", "powerCycles", "unsafeShutdowns",
+                        "mediaErrors", "errorLogEntries"):
+                val = dk.get(key)
+                if val is not None and int(val) < 0:
+                    fail(f"{dk.get('device')} NVMe {key} 为负: {val!r}")
+            if any(dk.get(k) is not None for k in ("wearPercent", "powerOnHours", "criticalTemperatureC")):
+                nvme_checked += 1
+        if nvme_checked:
+            ok(f"NVMe SMART 合理性已校验（{nvme_checked} 块盘带 SMART 数据）")
     else:
         fail("disks 为空")
 
