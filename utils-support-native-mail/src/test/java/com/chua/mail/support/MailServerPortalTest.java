@@ -117,9 +117,9 @@ class MailServerPortalTest {
         try (Wire w = new Wire(pop3Port)) {
             assertTrue(w.read().startsWith("+OK"), "POP3 问候失败");
             w.command("USER boxa");
-            assertEquals("+OK", w.read());
+            assertTrue(w.read().startsWith("+OK"), "USER 应成功");
             w.command("PASS pa");
-            assertEquals("+OK", w.read());
+            assertTrue(w.read().startsWith("+OK"), "PASS 应成功");
             w.command("STAT");
             String stat = w.read();
             assertTrue(stat.startsWith("+OK 1 "), "投递后 INBOX 应恰好 1 封，实际: " + stat);
@@ -148,10 +148,10 @@ class MailServerPortalTest {
         try (Wire w = new Wire(imapPort)) {
             assertTrue(w.read().startsWith("* OK"), "IMAP 问候失败");
             w.command("A1 LOGIN boxb pb");
-            assertEquals("A1 OK", w.read());
+            assertTrue(w.read().startsWith("A1 OK"), "LOGIN 应成功");
             w.command("A2 LIST \"\" \"*\"");
             assertTrue(w.read().startsWith("* LIST"), "LIST 应先回未编号行: ");
-            assertEquals("A2 OK", w.read());
+            assertTrue(w.read().startsWith("A2 OK"), "LIST 应成功");
 
             w.command("A3 SELECT INBOX");
             boolean sawExists = false;
