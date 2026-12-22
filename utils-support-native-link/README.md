@@ -64,7 +64,7 @@ cargo build --release
 # 在 Linux/容器（如 192.168.200.200 的 mvn-build）构建，将 target/release/librust_link.so 放回 resources；Windows 构建只得到 unsupported stub
 ```
 
-GitHub Actions：`.github/workflows/native-link.yml` 在 `ubuntu-22.04` 上构建 `linux-x86_64`，用 `aarch64-linux-gnu-gcc` 交叉编译 `linux-aarch64`，并用 `cargo-zigbuild` + `ziglang 0.17.1` 交叉编译 `darwin-x86_64` / `darwin-aarch64`；校验五平台架构与 9 个 JNI 导出符号，在 Linux x86_64 腿以 root/CAP_NET_RAW 运行 `src/smoke/java/.../RustLinkBridge.java` 的原始帧 + 802.1Q VLAN 回环冒烟，成功后产物可回填到 `build/link-native-artifacts` 分支。实测 run `50962390072` 五个 job 全部成功，Mac 两腿完成 `cargo zigbuild`、Mach-O 架构和导出符号校验；Mac 真机运行冒烟按设计未执行。
+GitHub Actions：`.github/workflows/native-link.yml` 在 `ubuntu-22.04` 上构建 `linux-x86_64`，用 `aarch64-linux-gnu-gcc` 交叉编译 `linux-aarch64`，并用 `cargo-zigbuild` + `ziglang 0.17.1` 交叉编译 `darwin-x86_64` / `darwin-aarch64`；校验五平台架构与 9 个 JNI 导出符号，在 Linux x86_64 腿以 root/CAP_NET_RAW 运行 `src/smoke/java/.../RustLinkBridge.java` 的原始帧 + 802.1Q VLAN 回环冒烟。run `50962390072` 五个构建 job 全部成功，run `50966836356` 以 `commit_back=true` 回填成功，`build/link-native-artifacts` 提交 `e5edc46` 含五个平台动态库；Mac 真机运行冒烟按设计未执行。
 
 ## 边界
 

@@ -301,7 +301,7 @@ jobs:
               exit 0
             fi
             git add 'utils-support-native-link/src/main/resources/native'
-            git commit -m "由 native-link workflow 自动回填 Linux 动态库"
+            git commit -m "由 native-link workflow 自动回填五平台动态库"
             git push --force \
               "https://x-access-token:${ARTIFACT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
               "HEAD:refs/heads/${BRANCH}"
