@@ -1,0 +1,36 @@
+name: native-link-macos-smoke
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'utils-support-native-link/**'
+      - '.github/workflows/native-link-macos-smoke.yml'
+
+jobs:
+  neighbor:
+    name: macos-arm64-neighbor-smoke
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: JNI runtime smoke (macOS neighbor table)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LIB="$(find utils-support-native-link/src/main/resources/native/darwin-aarch64 \
+            -type f -name 'librust_link.dylib' -print -quit)"
+          test -n "$LIB" || { echo "ASSERT FAIL missing macOS arm64 dylib"; exit 1; }
+          rm -rf target/smoke
+          javac -encoding UTF-8 -d target/smoke \
+            utils-support-native-link/src/smoke/java/com/chua/link/support/bridge/RustLinkBridge.java
+          "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge \
+            --macos-neighbor "$(pwd)/$LIB"

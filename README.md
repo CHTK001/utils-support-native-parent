@@ -72,7 +72,7 @@ x86_64 dylib 无法 dlopen），属设计内。
   `IOException`。只补 `.so`/`.dylib` 无法被 Java 侧加载，需先改造桥接层的库名与资源目录解析。
 - **needle**：仓库内没有 native 源码，能力来自上游 crate，不产出动态库。
 - **cuda**：只做运行时环境检测，不分发动库。
-- **link**：唯一 `arp` SPI 实现归 `utils-support-native-link`（原 `utils-support-native-arp` 已删除，避免双实现）。Linux `AF_PACKET` 原始帧 I/O；Linux/Windows/macOS 邻居表用于 ARP 预过滤。五平台二进制已入库；`native-link.yml` 在 GitHub Actions 构建/校验五平台，并在 Linux root 下测原始帧与 VLAN，在 macOS ARM64 runner 上实测默认网关邻居表 JNI。macOS 真机之外的调用由 fail-open 保证。
+- **link**：唯一 `arp` SPI 实现归 `utils-support-native-link`（原 `utils-support-native-arp` 已删除，避免双实现）。Linux `AF_PACKET` 原始帧 I/O；Linux/Windows/macOS 邻居表用于 ARP 预过滤。五平台二进制已入库；`native-link.yml` 构建/校验并回填五平台产物，Linux root 下测原始帧与 VLAN；macOS ARM64 邻居表运行验证由独立 `native-link-macos-smoke.yml` 手动触发，避免 macOS runner 队列阻塞产物回填。调用失败按 fail-open 处理。
 
 ## 编译级别与运行时要求
 

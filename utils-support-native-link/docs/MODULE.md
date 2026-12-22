@@ -20,11 +20,11 @@
 | Linux `AF_PACKET` 原生实现 | 支持 | `src/main/rust/src/lib.rs`（`socket(AF_PACKET, SOCK_RAW|SOCK_CLOEXEC)`、bind、sendto、poll+recvmsg、PACKET_AUXDATA VLAN 还原、PACKET_ADD/DROP_MEMBERSHIP、PACKET_IGNORE_OUTGOING） |
 | Windows / macOS 原始链路层帧 | 不支持 | 需要 Npcap/BPF 与提权，本模块诚实返回 unsupported（`isSupported=false`，`LinkSocket.open` 抛 IOException），不伪造 |
 | **Windows 邻居表读取（ARP 预过滤用）** | **支持** | `src/main/rust/src/neighbor.rs` 直接 link `iphlpapi` 的 `GetIpNetTable`（零额外 crate）+ UDP 批量触发；解析 stride=24、`dwAddr` @16，只保留有真实 MAC 的条目；本机 Windows 实测 `MISSED=0 PASS`，保留 104/254 候选、单轮 801~2408ms |
-| macOS 邻居表读取（ARP 预过滤用） | 支持 | `neighbor.rs` 使用 `sysctl(NET_RT_FLAGS)` + `rt_msghdr2` / `sockaddr_dl`；`neighborSupported()=true`。主线 CI 的 macOS ARM64 runtime smoke 实测默认网关与真实 MAC，失败时 fail-open |
+| macOS 邻居表读取（ARP 预过滤用） | 支持 | `neighbor.rs` 使用 `sysctl(NET_RT_FLAGS)` + `rt_msghdr2` / `sockaddr_dl`；`neighborSupported()=true`。独立 `native-link-macos-smoke.yml` 在 macOS ARM64 runner 实测默认网关与真实 MAC，失败时 fail-open |
 | Windows `rust_link.dll` 预编译产物 | 支持 | `src/main/resources/native/windows-x86_64/rust_link.dll`（296448 字节）；同一 cdylib 在 Windows 上提供邻居表能力，原始帧能力仍如实报 unsupported |
 | Linux `librust_link.so` 预编译产物 | 支持 | `src/main/resources/native/linux-x86_64/librust_link.so`（291280 字节，SHA256 `34CD89EF360FD7689AAF2B05A0EB9A3F96348F0C683B6FDFC85E6E47726FB69B`）；由 `192.168.200.200` 的 `mvn-build` 容器（Ubuntu 26.04 / rustc 1.93.1）执行 `cargo build --release` 产出 |
 | Linux root/CAP_NET_RAW 帧收发回环 | 支持 | 容器内 root（`CapEff=00000000a80425fb`，`CAP_NET_RAW=true`）运行 `LinuxLinkLoopbackProbe`：`RAW_LOOPBACK_OK`（自定义 EtherType 0x88B5）、`VLAN_LOOPBACK_OK`（802.1Q TPID=0x8100 VLAN=100 PCP=3）、`CONVENIENCE_SEND_OK`、`TIMEOUT_OK`、`PROMISC_TOGGLE_OK`、`CLOSED_REJECT_OK`、`LIVE_LINK_OK` |
-| GitHub Actions 五平台构建与回填（`native-link.yml`） | 支持 | 五平台构建、架构及 9 个 JNI 导出断言见历史 run `50971780278`；本生产提交新增 macOS ARM64 runtime smoke 和五平台 artifact backfill |
+| GitHub Actions 五平台构建与回填（`native-link.yml`） | 支持 | 五平台构建、架构及 9 个 JNI 导出断言见历史 run `50971780278`；五平台动态库由 `collect` job 回填；macOS ARM64 runtime smoke 由独立 `native-link-macos-smoke.yml` 手动 workflow 负责 |
 
 ## 3. SPI 支持矩阵
 
