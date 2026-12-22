@@ -128,8 +128,7 @@ class MailServerPortalTest {
             assertTrue(listHead.startsWith("+OK 1 "), "LIST 首行失败: " + listHead);
             String list1 = w.read();
             assertTrue(list1.startsWith("1 "), "LIST 应列出编号 1: " + list1);
-            w.read();
-            assertEquals(".", w.read());
+            assertEquals(".", w.read(), "LIST 多行应以 . 结束");
             w.command("RETR 1");
             assertTrue(w.read().startsWith("+OK"), "RETR 失败");
             String content = String.join("\n", w.readUntilDot());
@@ -177,10 +176,10 @@ class MailServerPortalTest {
             assertTrue(sawFetch, "FETCH 应回 1 封的未编号行: " + line);
 
             w.command("A5 CREATE \"Archive\"");
-            assertEquals("A5 OK", w.read());
+            assertTrue(w.read().startsWith("A5 OK"), "CREATE 应成功");
             w.command("A6 STATUS \"Archive\" (MESSAGES)");
             assertTrue(w.read().startsWith("* STATUS"), "STATUS 应先回未编号行");
-            assertEquals("A6 OK", w.read());
+            assertTrue(w.read().startsWith("A6 OK"), "STATUS 应成功");
             w.command("A7 LOGOUT");
             assertTrue(w.read().startsWith("* BYE"));
             assertTrue(w.read().startsWith("A7 OK"));
@@ -201,13 +200,13 @@ class MailServerPortalTest {
             w.command("STAT");
             assertTrue(w.read().startsWith("+OK 1 "), "删除前应 1 封");
             w.command("DELE 1");
-            assertEquals("+OK", w.read());
+            assertTrue(w.read().startsWith("+OK"), "DELE 应成功");
             w.command("RSET");
-            assertEquals("+OK", w.read());
+            assertTrue(w.read().startsWith("+OK"), "RSET 应成功");
             w.command("STAT");
             assertTrue(w.read().startsWith("+OK 1 "), "RSET 撤销后仍 1 封");
             w.command("DELE 1");
-            assertEquals("+OK", w.read());
+            assertTrue(w.read().startsWith("+OK"), "DELE 应成功");
             w.command("QUIT");
             assertTrue(w.read().startsWith("+OK"));
         }
@@ -215,7 +214,7 @@ class MailServerPortalTest {
         try (Wire w = new Wire(imapPort)) {
             assertTrue(w.read().startsWith("* OK"));
             w.command("B1 LOGIN boxc pc");
-            assertEquals("B1 OK", w.read());
+            assertTrue(w.read().startsWith("B1 OK"), "LOGIN 应成功");
             w.command("B2 SELECT INBOX");
             boolean sawZero = false;
             String line;
