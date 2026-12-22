@@ -6,7 +6,8 @@ use jni::JNIEnv;
 
 /// 当前平台是否支持「低成本读取邻居表」。
 ///
-/// Linux（/proc/net/arp）与 Windows（GetIpNetTable）都支持；macOS 尚未实现。
+/// Linux（/proc/net/arp）、Windows（GetIpNetTable）与 macOS
+/// （sysctl(NET_RT_FLAGS)）都支持；macOS 的真机运行尚未实测。
 #[no_mangle]
 pub extern "system" fn Java_com_chua_link_support_bridge_RustLinkBridge_neighborSupported<'local>(
     _env: JNIEnv<'local>,

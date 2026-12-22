@@ -3,9 +3,10 @@ name: native-link
 # rust_link 交叉编译：Linux x86_64 原生构建 + Linux aarch64 交叉编译。
 # 产物回填到分支 build/link-native-artifacts，由维护者合并到 main。
 #
-# 本模块只支持 Linux（AF_PACKET 原始帧 socket），Windows/macOS 在 JNI 层显式返回
-# unsupported，因此不构建无意义的 stub 产物。校验流程：架构 → JNI 导出符号（整 token
-# 匹配）→ x86_64 腿上以 root/CAP_NET_RAW 跑真实 lo 原始帧 / 802.1Q VLAN 回环冒烟。
+# 原始帧 socket 只支持 Linux（AF_PACKET）；Windows/macOS 同时构建邻居表 JNI，供
+# scatter ARP 预过滤使用，原始帧 API 仍显式返回 unsupported。校验流程：架构 → JNI
+# 导出符号（整 token 匹配）→ x86_64 腿上以 root/CAP_NET_RAW 跑真实 lo 原始帧 /
+# 802.1Q VLAN 回环冒烟。
 
 on:
   workflow_dispatch:

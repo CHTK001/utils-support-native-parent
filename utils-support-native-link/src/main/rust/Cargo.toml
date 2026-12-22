@@ -16,7 +16,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 # Linux 使用内核 AF_PACKET 原始套接字，不引入 libc/pnet/npcap 等额外 crate；
-# Windows / macOS 明确报告不支持（原始链路层帧需要 Npcap/BPF 与提权，不在本模块伪造）。
+# Windows / macOS 的原始链路层帧明确报告不支持（需要 Npcap/BPF 与提权）；
+# 邻居表读取仍按各平台实现，用于 scatter ARP 预过滤。
 
 [features]
 default = []

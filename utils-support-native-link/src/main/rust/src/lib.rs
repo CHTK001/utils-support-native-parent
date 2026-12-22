@@ -7,8 +7,10 @@
 //!   elevation), but the **neighbor table** path is implemented via the built-in
 //!   `GetIpNetTable` API — see `neighbor.rs`. That is what scatter's ARP
 //!   prefilter needs on Windows.
-//! * macOS: not implemented for either path; reported honestly as unsupported.
-//!   The Java object model (`LinkFrame`, `LinkAddress`, ...) still works everywhere.
+//! * macOS: raw L2 frame I/O is still unsupported (it would need BPF plus
+//!   elevation), but the neighbor-table path is implemented with
+//!   `sysctl(NET_RT_FLAGS)` for scatter's ARP prefilter. The Java object model
+//!   (`LinkFrame`, `LinkAddress`, ...) still works everywhere.
 //!
 //! Handle encoding (jlong): high 32 bits = interface index, low 32 bits = socket fd.
 //! No heap state is kept across the JNI boundary, so a concurrent `close` can only
