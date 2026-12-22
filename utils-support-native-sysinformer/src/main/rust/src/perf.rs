@@ -253,6 +253,11 @@ pub(crate) fn now_utc_text() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    fmt_utc(secs)
+}
+
+/// Unix 秒 → UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`（纯函数，便于单测历法换算）。
+pub(crate) fn fmt_utc(secs: i64) -> String {
     let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let (y, m, d) = civil_from_days(days);
     let (hh, mm, ss) = (sod / 3600, (sod % 3600) / 60, sod % 60);
@@ -590,5 +595,33 @@ pub(crate) fn apply_nvme_identify_cctemp(d: &mut Disk, id: &[u8]) {
         if let Some(c) = nvme_kelvin_to_c(nvme_u16(id, 268)) {
             d.critical_temperature_c = Some(c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_utc;
+
+    #[test]
+    fn fmt_utc_matches_unix_vectors() {
+        // 期望值由独立实现（.NET DateTimeOffset.FromUnixTimeSeconds）对账，覆盖纪元边界、
+        // 世纪、闰年闰日（2000-02-29、2024-02-29）、闰年前一日与跨年。
+        assert_eq!(fmt_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(fmt_utc(1), "1970-01-01T00:00:01Z");
+        assert_eq!(fmt_utc(86_399), "1970-01-01T23:59:59Z");
+        assert_eq!(fmt_utc(86_400), "1970-01-02T00:00:00Z");
+        assert_eq!(fmt_utc(946_684_800), "2000-01-01T00:00:00Z");
+        assert_eq!(fmt_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(fmt_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(fmt_utc(1_704_067_200), "2024-01-01T00:00:00Z");
+        assert_eq!(fmt_utc(1_709_164_799), "2024-02-28T23:59:59Z");
+        assert_eq!(fmt_utc(1_709_164_800), "2024-02-29T00:00:00Z");
+        assert_eq!(fmt_utc(1_735_689_600), "2025-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn fmt_utc_negative_pre_epoch() {
+        // 1969-12-31T23:59:59Z（负秒，div_euclid/rem_euclid 保证不倒退到错误日期）
+        assert_eq!(fmt_utc(-1), "1969-12-31T23:59:59Z");
     }
 }
