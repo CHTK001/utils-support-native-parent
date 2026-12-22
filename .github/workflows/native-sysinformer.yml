@@ -763,17 +763,29 @@ jobs:
           BRANCH="build/sysinformer-native-artifacts"
           REPO_DIR="utils-support-native-sysinformer/src/main/resources/native"
           {
-            mkdir -p "$REPO_DIR"
-            cp -R dl/. "$REPO_DIR/"
             git config user.name  "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
+            # 关键：产物分支只需承载四个动态库，不跟 main 的其它文件（含 .github/workflows/*）。
+            # 若直接基于本次 checkout 的 main 树强推，diff 会包含对 workflow 文件的改动，
+            # 而 GITHUB_TOKEN 无 workflows 写权限会被拒（refusing to allow a GitHub App to create/update workflow）。
+            # 故先切到既有 build 分支顶端，只叠加本次产物，提交内容永不含 workflow 文件。
+            git fetch --quiet origin "$BRANCH" 2>/dev/null
+            if git rev-parse --verify -q "origin/$BRANCH" >/dev/null; then
+              git checkout -q -B "$BRANCH" "origin/$BRANCH"
+            else
+              git checkout -q --orphan "$BRANCH"
+              git rm -rq --cached . 2>/dev/null
+            fi
+            rm -rf "$REPO_DIR"
+            mkdir -p "$REPO_DIR"
+            cp -R dl/. "$REPO_DIR/"
             git add "$REPO_DIR"
             if git diff --cached --quiet; then
               echo "产物与仓库一致，无需提交"
             else
               echo "产物有变化（入库产物与本次源码构建不一致）："
               git diff --cached --stat
-              git commit -m "由 native-sysinformer workflow 自动回填多平台动态库"
+              git commit -q -m "由 native-sysinformer workflow 自动回填多平台动态库"
               git push --force \
                 "https://x-access-token:${ARTIFACT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
                 "HEAD:refs/heads/${BRANCH}"
