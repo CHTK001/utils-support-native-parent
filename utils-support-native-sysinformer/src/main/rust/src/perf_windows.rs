@@ -584,6 +584,215 @@ fn disk_instance_index(name: &str) -> Option<String> {
     }
 }
 
+/* -------- NVMe SMART/Health 日志（`IOCTL_STORAGE_QUERY_PROPERTY` 直调，不经 WMI / smartctl） -------- */
+
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+/// `STORAGE_PROPERTY_ID.StorageAdapterProtocolSpecificProperty`
+const STORAGE_PROPERTY_ADAPTER_PROTOCOL_SPECIFIC: u32 = 49;
+/// `STORAGE_PROTOCOL_TYPE.ProtocolTypeNvme`
+const NVME_PROTOCOL_TYPE: u32 = 3;
+/// `NVME_STORAGE_PROTOCOL_DATA_TYPE.NVMeDataTypeIdentify`
+const NVME_DATA_TYPE_IDENTIFY: u32 = 1;
+/// `NVME_STORAGE_PROTOCOL_DATA_TYPE.NVMeDataTypeLogPage`
+const NVME_DATA_TYPE_LOG_PAGE: u32 = 2;
+/// SMART / Health Information（NVMe 日志页 0x02）
+const NVME_LOG_SMART_HEALTH: u32 = 0x02;
+/// Identify Controller（CNS = 0x01）
+const NVME_IDENTIFY_CONTROLLER: u32 = 0x01;
+
+/// `STORAGE_PROTOCOL_SPECIFIC_DATA`（10 个 DWORD = 40 字节）。
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct StorageProtocolSpecificData {
+    protocol_type: u32,
+    data_type: u32,
+    protocol_data_request_value: u32,
+    protocol_data_request_sub_value: u32,
+    protocol_data_offset: u32,
+    protocol_data_length: u32,
+    fixed_protocol_return_data: u32,
+    protocol_data_request_sub_value2: u32,
+    protocol_data_request_sub_value3: u32,
+    protocol_data_request_sub_value4: u32,
+}
+
+/// `IOCTL_STORAGE_QUERY_PROPERTY` 的协议查询输入：`PropertyId(4) + QueryType(4) + STORAGE_PROTOCOL_SPECIFIC_DATA(40)`。
+///
+/// 本机（Windows 10 19045 + Samsung SSD 980 NVMe）实测：协议数据必须紧跟 `QueryType`（偏移 8）放置；
+/// 按 `sizeof(STORAGE_PROPERTY_QUERY)` = 12 对齐放置会返回 `ERROR_INVALID_PARAMETER (87)`。
+#[repr(C)]
+struct ProtocolQueryInput {
+    property_id: u32,
+    query_type: u32,
+    psd: StorageProtocolSpecificData,
+}
+
+/// 打开 `\\.\PhysicalDriveN` 发一次 NVMe 协议查询（Identify / Log Page），返回数据区。
+fn nvme_protocol_query(index: u32, data_type: u32, request_value: u32, data_len: usize) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    let path: Vec<u16> = format!("\\\\.\\PhysicalDrive{index}\0").encode_utf16().collect();
+    let open = |access: u32| unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    };
+    // 查询类 IOCTL 不需要读写权限：先以 0 权限打开，失败再退回读写权限
+    let handle: HANDLE = match open(0) {
+        Ok(h) => h,
+        Err(_) => match open(0xC000_0000) {
+            Ok(h) => h,
+            Err(_) => return None,
+        },
+    };
+    let input = ProtocolQueryInput {
+        property_id: STORAGE_PROPERTY_ADAPTER_PROTOCOL_SPECIFIC,
+        query_type: 0, // PropertyStandardQuery
+        psd: StorageProtocolSpecificData {
+            protocol_type: NVME_PROTOCOL_TYPE,
+            data_type,
+            protocol_data_request_value: request_value,
+            protocol_data_request_sub_value: 0,
+            protocol_data_offset: std::mem::size_of::<StorageProtocolSpecificData>() as u32,
+            protocol_data_length: data_len as u32,
+            ..Default::default()
+        },
+    };
+    let mut out = vec![0u8; 48 + data_len + 64];
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&input as *const ProtocolQueryInput as *const std::ffi::c_void),
+            std::mem::size_of::<ProtocolQueryInput>() as u32,
+            Some(out.as_mut_ptr() as *mut std::ffi::c_void),
+            out.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    ok.ok()?;
+    // 输出：STORAGE_PROTOCOL_DATA_DESCRIPTOR（Version 4 + Size 4 + PSD 40）；
+    // 数据区起点 = 8 + ProtocolDataOffset（从 PSD 起算，通常 40 → 48）
+    if out.len() < 48 {
+        return None;
+    }
+    let pdo = u32::from_le_bytes([out[24], out[25], out[26], out[27]]) as usize;
+    let pdl = u32::from_le_bytes([out[28], out[29], out[30], out[31]]) as usize;
+    let start = 8usize.checked_add(pdo)?;
+    let len = pdl.min(data_len);
+    let end = start.checked_add(len)?;
+    if pdl == 0 || end > out.len() || end > returned as usize {
+        return None;
+    }
+    Some(out[start..end].to_vec())
+}
+
+fn nvme_le16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn nvme_le32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// NVMe 128 位小端计数 → i64（超出饱和）。
+fn nvme_le128_i64(b: &[u8], off: usize) -> Option<i64> {
+    let arr: [u8; 16] = b.get(off..off + 16)?.try_into().ok()?;
+    let v = u128::from_le_bytes(arr);
+    Some(if v > i64::MAX as u128 { i64::MAX } else { v as i64 })
+}
+
+/// NVMe 温度（开尔文）→ 摄氏度；0 表示未上报。
+fn nvme_kelvin_to_c(k: u16) -> Option<f64> {
+    if k == 0 {
+        return None;
+    }
+    let c = k as f64 - 273.0;
+    if (-20.0..=150.0).contains(&c) {
+        Some(round1(c))
+    } else {
+        None
+    }
+}
+
+/// 用 NVMe SMART/Health 日志页（512 字节）与 Identify Controller 覆盖/补齐磁盘字段。
+///
+/// * Composite Temperature → `temperatureC`；传感器 1..8 分别填 `sensor1C`/`sensor2C`，最高有效传感器 → `temperatureMaxC`；
+/// * Percentage Used → `wearPercent`；Available Spare / Threshold → `sparePercent`/`spareThresholdPercent`；
+/// * Data Units Read/Written、Host Read/Write Commands、Controller Busy Time、Power Cycles、Power On Hours、
+///   Unsafe Shutdowns、Media Errors、Error Log Entries、Warning/Critical Composite Temperature Time、
+///   Thermal Management T1/T2 计数与时长 → 对应字段；
+/// * Critical Warning ≠ 0 → `health = "Warning"`；Identify Controller 的 CCTEMP → `criticalTemperatureC`。
+fn apply_nvme_smart(d: &mut Disk, index: u32) {
+    let Some(log) = nvme_protocol_query(index, NVME_DATA_TYPE_LOG_PAGE, NVME_LOG_SMART_HEALTH, 512) else {
+        return;
+    };
+    if log.len() < 232 {
+        return;
+    }
+    if let Some(t) = nvme_kelvin_to_c(nvme_le16(&log, 1)) {
+        d.temperature_c = Some(t);
+    }
+    d.spare_percent = Some(log[3] as f64);
+    d.spare_threshold_percent = Some(log[4] as f64);
+    d.wear_percent = Some(log[5] as f64);
+    d.data_units_read = nvme_le128_i64(&log, 32);
+    d.data_units_written = nvme_le128_i64(&log, 48);
+    d.host_read_commands = nvme_le128_i64(&log, 64);
+    d.host_write_commands = nvme_le128_i64(&log, 80);
+    d.controller_busy_minutes = nvme_le128_i64(&log, 96);
+    d.power_cycles = nvme_le128_i64(&log, 112);
+    d.power_on_hours = nvme_le128_i64(&log, 128);
+    d.unsafe_shutdowns = nvme_le128_i64(&log, 144);
+    d.media_errors = nvme_le128_i64(&log, 160);
+    d.error_log_entries = nvme_le128_i64(&log, 176);
+    d.warning_temp_time_min = Some(nvme_le32(&log, 192) as i64);
+    d.critical_temp_time_min = Some(nvme_le32(&log, 196) as i64);
+    let mut hottest: Option<f64> = None;
+    for i in 0..8 {
+        if let Some(c) = nvme_kelvin_to_c(nvme_le16(&log, 200 + i * 2)) {
+            if i == 0 {
+                d.sensor1_c = Some(c);
+            } else if i == 1 {
+                d.sensor2_c = Some(c);
+            }
+            hottest = Some(hottest.map_or(c, |h: f64| h.max(c)));
+        }
+    }
+    if let Some(h) = hottest {
+        d.temperature_max_c = Some(d.temperature_max_c.map_or(h, |t| t.max(h)));
+    }
+    d.thermal_mgmt_t1_transitions = Some(nvme_le32(&log, 216) as i64);
+    d.thermal_mgmt_t2_transitions = Some(nvme_le32(&log, 220) as i64);
+    d.thermal_mgmt_t1_time_min = Some(nvme_le32(&log, 224) as i64);
+    d.thermal_mgmt_t2_time_min = Some(nvme_le32(&log, 228) as i64);
+    if log[0] != 0 {
+        d.health = Some("Warning".to_string());
+    }
+    if let Some(id) = nvme_protocol_query(index, NVME_DATA_TYPE_IDENTIFY, NVME_IDENTIFY_CONTROLLER, 4096) {
+        if id.len() >= 270 {
+            if let Some(c) = nvme_kelvin_to_c(nvme_le16(&id, 268)) {
+                d.critical_temperature_c = Some(c);
+            }
+        }
+    }
+}
+
 fn fill_disks(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, storage: Option<&wmi::WMIConnection>) {
     // MSFT_* 类位于 root\Microsoft\Windows\Storage 命名空间（不是默认的 root\cimv2）
     let phys = query_on(
@@ -700,6 +909,12 @@ fn fill_disks(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, storage: Option
                 }
                 d.read_errors_uncorrected = v_f64(rc, "ReadErrorsUncorrected");
                 d.write_errors_uncorrected = v_f64(rc, "WriteErrorsUncorrected");
+            }
+            if let Ok(no) = id.parse::<u32>() {
+                // NVMe 盘直读 SMART/Health 日志页，补齐 WMI 可靠性计数器不暴露的字段（非 NVMe 盘跳过）
+                if matches!(d.bus_type.as_deref(), Some("NVMe") | None) {
+                    apply_nvme_smart(&mut d, no);
+                }
             }
             if let Some(style) = style_by_disk.get(id) {
                 d.partition_style = Some(style.clone());
