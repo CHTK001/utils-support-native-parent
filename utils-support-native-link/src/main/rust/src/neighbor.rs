@@ -228,7 +228,9 @@ fn read_neighbors(hosts: &[String]) -> Vec<NeighborEntry> {
     const CTL_NET: i32 = 4;
     const PF_ROUTE: i32 = 17;
     const AF_INET: i32 = 2;
-    const NET_RT_FLAGS: i32 = 6;
+    // Darwin sysctl(CTL_NET, PF_ROUTE, ...): NET_RT_FLAGS = 2。
+    // 6 是 NET_RT_IFLIST2，返回网卡列表而不是邻居路由项。
+    const NET_RT_FLAGS: i32 = 2;
     const RTF_LLINFO: i32 = 0x400;
     const RTA_DST: i32 = 0x1;
     const RTA_GATEWAY: i32 = 0x2;
