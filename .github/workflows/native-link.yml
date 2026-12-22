@@ -116,11 +116,12 @@ jobs:
           # GitHub 的 ubuntu-22.04 镜像没有 zig0.14 apt 包。官方
           # cargo-zigbuild pip 包会同时安装 ziglang，并由 cargo-zigbuild
           # 通过 `python3 -m ziglang` 自动定位 Zig。
-          python3 -m pip install --user --upgrade "cargo-zigbuild==0.19.8"
+          python3 -m pip install --user --upgrade \
+            "cargo-zigbuild==0.19.8" "ziglang==0.17.1"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$PATH"
           python3 -m ziglang version
-          cargo zigbuild --version
+          cargo zigbuild --help >/dev/null
 
       - name: Build (cargo zigbuild, macOS cdylib)
         if: matrix.zigbuild == true
