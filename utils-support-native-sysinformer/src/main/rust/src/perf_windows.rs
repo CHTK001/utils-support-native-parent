@@ -1313,6 +1313,7 @@ fn fill_nets(snap: &mut PerfSnapshot) {
 pub(crate) fn collect() -> Result<PerfSnapshot, String> {
     let mut snap = PerfSnapshot::default();
     snap.source = Some("local-windows".to_string());
+    snap.collected_at = Some(crate::perf::now_utc_text());
     // 分段耗时（诊断用）：设环境变量 SYSINFORMER_PERF_TRACE=1 时向 stderr 打点
     let trace = std::env::var_os("SYSINFORMER_PERF_TRACE").is_some();
     let mut mark_at = std::time::Instant::now();

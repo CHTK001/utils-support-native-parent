@@ -528,6 +528,7 @@ pub(crate) fn collect() -> Result<PerfSnapshot, String> {
     });
     let mut snap = PerfSnapshot::default();
     snap.source = Some("local-macos".to_string());
+    snap.collected_at = Some(crate::perf::now_utc_text());
     snap.cpu = cpu;
     snap.memory = memory;
     snap.disks = disks;

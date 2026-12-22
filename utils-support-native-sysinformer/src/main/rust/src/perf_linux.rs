@@ -1093,6 +1093,7 @@ fn fill_nets(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
 pub(crate) fn collect() -> Result<PerfSnapshot, String> {
     let mut snap = PerfSnapshot::default();
     snap.source = Some("local-linux".to_string());
+    snap.collected_at = Some(crate::perf::now_utc_text());
     let t0 = Instant::now();
     let a = take_sample();
     let t1 = Instant::now();

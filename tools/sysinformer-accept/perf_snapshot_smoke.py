@@ -78,6 +78,15 @@ def main():
     else:
         fail(f"source = {src!r}, expected local-{args.platform}")
 
+    # collectedAt：native 应带真实采集时间戳（YYYY-MM-DDTHH:MM:SSZ），非空且形如 ISO。
+    # （spring-support NativePerfCollector 会按本机时区覆盖，这里保证 native 独立契约自洽）
+    cat = d.get("collectedAt")
+    import re as _re
+    if cat and _re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", str(cat)):
+        ok(f"collectedAt = {cat}")
+    else:
+        fail(f"collectedAt 非法或缺失: {cat!r}")
+
     # ---------------- cpu ----------------
     cpu = d.get("cpu") or {}
     vendor = cpu.get("vendor")
