@@ -21,7 +21,7 @@ common 的 `LinkSocket` 门户的 native 实现（Rust `rust_link` JNI）+ ARP �
 - **Linux**：Rust `rust_link` 使用 `AF_PACKET` + `SOCK_RAW` 绑定网卡收发完整以太网帧；需要 `root` 或 `CAP_NET_RAW`。接收用 `poll + recvmsg` 启用 `PACKET_AUXDATA`，可还原内核剥离的 802.1Q/802.1ad VLAN 标签（实测 0x8100 VLAN=100 PCP=3 回环通过）。`librust_link.so` 已入库 `src/main/resources/native/linux-x86_64/`。
 - **Windows / macOS**：原始链路层帧不可用——门户 `LinkSocket.isAvailable()` 为 `false`，`LinkSocket.open(...)` 抛出可读 `IOException`（需要 Npcap/BPF 与提权，本模块不伪造）；纯 Java 对象在 common 模块，全平台可用。
 - **Windows 邻居表（ARP 预过滤）**：`RustLinkBridge.neighborSupported()` 为 `true`，实现为「UDP 对候选地址各发一包触发 ARP 解析 → 读 `GetIpNetTable`」，只保留有真实 MAC 的条目，并把本机地址视为恒存在。本机 Windows 实测 `/24` 保留 104/254 候选、`MISSED=0`。`rust_link.dll` 已入库 `src/main/resources/native/windows-x86_64/`。
-- **macOS 邻居表**：尚未实现（需 `sysctl(NET_RT_FLAGS)` + sockaddr 解析），`neighborSupported()` 为 `false`，预过滤按 fail-open 处理。
+- **macOS 邻居表**：已实现 `sysctl(CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS=2, RTF_LLINFO)` + `rt_msghdr2`/`sockaddr_dl` 解析，`neighborSupported()` 为 `true`；macOS 真机 smoke workflow 已提供，但本轮 GitHub macOS runner 三次排队均未分配（`runner_id=0`, `steps=[]`），故未声称实机通过；运行失败按 fail-open 处理。
 
 ## 示例（只依赖 common 门户）
 
