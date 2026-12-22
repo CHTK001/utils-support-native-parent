@@ -32,11 +32,11 @@
 
 ## 4. 任务：已完成
 
-- 暂无
+- ~~新建 `utils-support-native-mail`~~（2026-12-22，证据：`cargo build --release` EXIT=0（0 warning）；`mvn -o -q compile -pl utils-support-native-mail -DskipTests` EXIT=0；门户测试 `MailServerPortalTest` 5/5（`Tests run: 5, Failures: 0, Errors: 0, Skipped: 0`，真实 Socket 线协议：SPI 注册 3 协议、SMTP AUTH 错密码被拒 535、SMTP 投递→POP3 读同邮箱、IMAP LOGIN/SELECT/FETCH/CREATE/STATUS、POP3 DELE/RSET/QUIT 提交删除后 IMAP 见 0 封））
 
 ## 5. 任务：进行中
 
-- 新建 `utils-support-native-mail`（2026-12-21，进行中）：Rust crate `rust_mail`（SMTP/POP3/IMAP 状态机 + JNI 入口）已建并 `cargo build --release` 产出 `rust_mail.dll` 入库；Java 侧 `RustMailBridge`（JNI 桥 + 库加载降级）、`MailServerOptions`（配置单例）、`MailEngineStore`（Engine 存储 + 账号校验）、`AbstractMailServer`（生命周期基类）、`SmtpServer`/`Pop3Server`/`ImapServer`（`@Spi` + 索引）已建；`mvn -o -q compile` EXIT=0；门户测试 `MailServerPortalTest` 编写中（SPI 注册 + SMTP 投递 + POP3/IMAP 读取 + 删除提交）。
+- 无
 
 ## 6. 任务：未完成
 
@@ -48,5 +48,5 @@
 
 - 关键类/入口：`com.chua.mail.support.bridge.RustMailBridge`（JNI 声明：`open(protocol, configJson, store)→handle`、`start(handle,host,port)`、`stop`、`isRunning`、`getPort`、`getActiveConnections`、`close`；`NativeLoader.of("rust_mail")` 加载，失败 warn + `isLoaded()=false` 降级）；`MailServerOptions.shared()`（系统属性 `mail.server.domain/greeting/timeout-secs/max-message-size/engine/jdbc-url/users`）；`MailEngineStore.shared()`（`authUser/storeMessage/listMessages/getRaw/exists/setFlags/delete/purgeDeleted/listFolders/createFolder/deleteFolder/renameFolder`，供 Rust JNI 回调）；`AbstractMailServer`（`mailProtocol()`/`mailProtocolName()` 抽象，`doStart`=open+start、`doStop`=stop、`getPort` 回读 Rust 实际端口）。
 - 当前有效口径：协议代码 SMTP=1/POP3=2/IMAP=3；三协议共享 `MailEngineStore.shared()`，SMTP DATA 按 RCPT local-part 大写不敏感转小写后投递；账号缺省 `admin/admin`，`mail.server.users` 传 JSON 数组覆盖；Engine 默认 `memory`（`CREATE TABLE` 由 `createQuiet` 静默吞掉、probe 用空表 SELECT 判定可用，内存引擎首次 INSERT 自动建表）。
-- 易踩坑：① jni 0.21 中 `jbyte`=`i8`，`set_byte_array_region`/`get_byte_array_region` 需要 `&[i8]` 转换（`to_jbytes`/`to_ubytes`），Java `[B` 与 `i8` 一一对应；② `call_method` 需 `&mut JNIEnv`（`with_env` 传可变引用），`ret.z()` 直接回 `bool`（不要 `!=0`）、`JString←JObject` 用 `String::from(JavaStr)`；③ 回调闭包里 `get_string().map(|x| x.into())` 会因目标类型推断成 `str` 报 unsized——必须 `String::from(x)`；④ Rust `format!` 的格式串不能用 `+` 拼接常量；⑤ `TcpListener::bind((host, 0))` 回写实际端口用 `local_addr().port()`。⑥ **内存引擎不支持 `CREATE TABLE`**（`MemorySqlParser.parseDml` 只认 INSERT/UPDATE/DELETE），建表 DDL 必须吞异常 + 用空表 SELECT 探活，不能假设 DDL 一定成功。⑦ `AbstractServer.start()` 是 `final synchronized`，`doStart` 里 `native` 不可用要抛 `RuntimeException`/`IOException`（`PortBindRetry` 会包 BindException 重试）。
-- 最近一次大任务结论：2026-12-21 新建 `utils-support-native-mail`（Rust `rust_mail` cdylib + Java `Server` SPI 实现三件套 + `Engine` 存储桥），Windows DLL 已 `cargo build --release` 入库并 `mvn -o compile` 通过；门户测试 `MailServerPortalTest` 正在补跑，通过后把证据回填 §4/§5。
+- 易踩坑：① jni 0.21 中 `jbyte`=`i8`，`set_byte_array_region`/`get_byte_array_region` 需要 `&[i8]` 转换（`to_jbytes`/`to_ubytes`），Java `[B` 与 `i8` 一一对应；② `call_method` 需 `&mut JNIEnv`（`with_env` 传可变引用），`ret.z()` 直接回 `bool`（不要 `!=0`）、`JString←JObject` 用 `String::from(JavaStr)`；③ 回调闭包里 `get_string().map(|x| x.into())` 会因目标类型推断成 `str` 报 unsized——必须 `String::from(x)`；④ Rust `format!` 的格式串不能用 `+` 拼接常量；⑤ `TcpListener::bind((host, 0))` 回写实际端口用 `local_addr().port()`。⑥ **内存引擎不支持 `CREATE TABLE`**（`MemorySqlParser.parseDml` 只认 INSERT/UPDATE/DELETE），建表 DDL 必须吞异常 + 用空表 SELECT 探活，不能假设 DDL 一定成功。⑦ `AbstractServer.start()` 是 `final synchronized`，`doStart` 里 `native` 不可用要抛 `RuntimeException`/`IOException`（`PortBindRetry` 会包 BindException 重试）。⑧ **Windows `accept()` 出来的连接会继承监听器的非阻塞模式**：监听器 `set_nonblocking(true)` 后，接受的 `conn` 必须 `conn.set_nonblocking(false)`，否则协议读立刻拿到 `WSAEWOULDBLOCK(10035)` 被当作 EOF——这是「问候语发出后连接立即被关」的真因（2026-12-22 实测）；⑨ **不要在 accept 循环里每轮 `TcpListener::try_clone()`**：Windows 上克隆句柄的阻塞模式不随原监听器继承，`accept()` 永久阻塞 → `stop()` 的 `thread::join()` 死锁（实测 `RustMailBridge.stop(Native Method)` 挂死）；正确做法是把监听器 move 进 accept 线程、保留 nonblocking + 50ms 轮询 `stop` 标志；⑩ **AUTH 机制名大小写不敏感但 base64 载荷大小写敏感**：不能把整段 `rest` 转大写再取载荷（会毁掉 base64，明文 AUTH PLAIN 恒 535），必须只对机制名转大写。
+- 最近一次大任务结论：2026-12-22 完成 `utils-support-native-mail`（Rust `rust_mail` cdylib + Java `Server` SPI 实现三件套 + `Engine` 存储桥）：窗口 DLL `cargo build --release` 0 warning、`mvn -o -q compile` EXIT=0、门户测试 `MailServerPortalTest` 5/5 通过；已修三处真实缺陷（Windows accept 非阻塞继承、accept 循环 try_clone 死锁、AUTH PLAIN 载荷被 upper 化）。
