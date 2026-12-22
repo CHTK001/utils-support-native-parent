@@ -26,3 +26,5 @@
 ## 提交
 
 只提交自己的文件；产物变更必须标注需要同步发布的上层模块。
+
+**推送口径（2026-12-22 实测，覆盖旧的「推送一律走 gitee」）**：本仓只有 `origin` = `https://github.com/CHTK001/utils-support-native-parent.git`，**没有 `gitee` remote**，当前分支是 `main`（不是 `master`）。可用的推送是 `git push origin main`；此前记的 `git push gitee master` 会报 `src refspec master does not match any`。共享工作区并发时先 `git fetch origin main` 再 `git rebase origin/main`，不要直接 push 或 `--amend`。
