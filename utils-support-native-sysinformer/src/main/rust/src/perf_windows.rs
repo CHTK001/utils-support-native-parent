@@ -296,6 +296,77 @@ fn cpu_microcode() -> Option<String> {
     }
 }
 
+/// `D3D_FEATURE_LEVEL` 值 → (主, 次)，未知返回 (0,0)。
+fn d3d_feature_level(fl: u32) -> (u32, u32) {
+    match fl {
+        0x9100 => (9, 1),
+        0x9200 => (9, 2),
+        0x9300 => (9, 3),
+        0xa000 => (10, 0),
+        0xa100 => (10, 1),
+        0xb000 => (11, 0),
+        0xb100 => (11, 1),
+        0xc000 => (12, 0),
+        0xc100 => (12, 1),
+        0xc200 => (12, 2),
+        _ => (0, 0),
+    }
+}
+
+/// DirectX 版本：注册表 `HKLM\SOFTWARE\Microsoft\DirectX\MaxFeatureLevel`（D3D_FEATURE_LEVEL）→ `DirectX 12.1`；
+/// 取不到该键时回落 `Version`（REG_SZ）。64 位进程读默认视图即 64 位键。
+fn direct_x_version() -> Option<String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub: Vec<u16> = "SOFTWARE\\Microsoft\\DirectX\0".encode_utf16().collect();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut fl: u32 = 0;
+        let mut fl_len = 4u32;
+        let mut ty = REG_VALUE_TYPE::default();
+        let name_fl: Vec<u16> = "MaxFeatureLevel\0".encode_utf16().collect();
+        let got_fl = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_fl.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(&mut fl as *mut u32 as *mut u8),
+            Some(&mut fl_len),
+        ) == ERROR_SUCCESS;
+        let mut ver_str: Option<String> = None;
+        if !got_fl || fl == 0 {
+            let mut buf = [0u16; 64];
+            let mut blen = (buf.len() * 2) as u32;
+            let mut vty = REG_VALUE_TYPE::default();
+            let name_v: Vec<u16> = "Version\0".encode_utf16().collect();
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(name_v.as_ptr()),
+                None,
+                Some(&mut vty),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut blen),
+            ) == ERROR_SUCCESS
+            {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or((blen as usize) / 2);
+                let s = String::from_utf16_lossy(&buf[..end.min(buf.len())]).trim().to_string();
+                if !s.is_empty() {
+                    ver_str = Some(s);
+                }
+            }
+        }
+        let _ = RegCloseKey(hkey);
+        if got_fl && fl != 0 {
+            let (maj, min) = d3d_feature_level(fl);
+            if maj > 0 {
+                return Some(format!("DirectX {maj}.{min}"));
+            }
+        }
+        ver_str.map(|v| format!("DirectX {v}"))
+    }
+}
+
 fn fill_cpu(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection, wmi_root: Option<&wmi::WMIConnection>) {
     let rows = query(wmi, "SELECT Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, CurrentClockSpeed, CurrentVoltage, L2CacheSize, L3CacheSize, VirtualizationFirmwareEnabled, VMMonitorModeExtensions FROM Win32_Processor");
     let mut cpu = Cpu::default();
@@ -1106,6 +1177,14 @@ fn fill_gpus(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
             g.max_mem_freq_mhz = num(11);
             g.driver_version = if f[12].is_empty() { None } else { Some(f[12].clone()) };
             out.push(g);
+        }
+    }
+    // DirectX 版本是系统级（每块 GPU 同一值）：注册表 MaxFeatureLevel，取不到留 None
+    if let Some(dx) = direct_x_version() {
+        for g in out.iter_mut() {
+            if g.direct_x_version.is_none() {
+                g.direct_x_version = Some(dx.clone());
+            }
         }
     }
     snap.gpus = out;

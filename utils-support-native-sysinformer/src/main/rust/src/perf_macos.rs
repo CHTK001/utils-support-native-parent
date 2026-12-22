@@ -475,6 +475,8 @@ fn fill_batteries(snap: &mut PerfSnapshot) {
         bat.time_to_full_sec = b.time_to_full_sec;
         bat.serial = b.serial;
         bat.manufacturer = b.manufacturer;
+        bat.chemistry = b.chemistry;
+        bat.manufacture_date = b.manufacture_date;
         out.push(bat);
     }
     snap.batteries = out;

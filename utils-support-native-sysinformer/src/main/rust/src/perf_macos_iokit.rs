@@ -813,6 +813,8 @@ pub(crate) struct BatteryInfo {
     pub time_to_full_sec: Option<i64>,
     pub serial: Option<String>,
     pub manufacturer: Option<String>,
+    pub chemistry: Option<String>,
+    pub manufacture_date: Option<String>,
 }
 
 /// 枚举 `AppleSmartBattery` 节点属性（与 `ioreg -r -c AppleSmartBattery -a` 同源）。
@@ -871,6 +873,22 @@ pub(crate) fn batteries() -> Vec<BatteryInfo> {
             "idle"
         };
         info.state = state.to_string();
+        // 化学类型：顶层 "Chemistry"，或嵌套 BatteryData.chemistry（真机 ioreg 两处都见过）。
+        info.chemistry = dict_str(pp, "Chemistry").or_else(|| {
+            let bd = dict_get(pp, "BatteryData");
+            dict_str(bd, "chemistry")
+        });
+        // 出厂日期：AppleSmartBattery."ManufactureDate" 为打包 u32：year=((v>>9)&0x7F)+1980, month=(v>>5)&0x0F, day=v&0x1F；
+        // 仅当解出的年月日落在合理范围才采用，否则留 null（不猜测/不冒充）。
+        if let Some(v) = dict_u64(pp, "ManufactureDate") {
+            let v = v as u32;
+            let year = ((v >> 9) & 0x7F) + 1980;
+            let month = (v >> 5) & 0x0F;
+            let day = v & 0x1F;
+            if (1990..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+                info.manufacture_date = Some(format!("{year:04}-{month:02}-{day:02}"));
+            }
+        }
         // 剩余时间（分钟 → 秒）；放电给 TimeRemaining，充满给 0/65535
         if let Some(min) = dict_i64_signed(pp, "TimeRemaining") {
             if min > 0 && min < 65535 {
