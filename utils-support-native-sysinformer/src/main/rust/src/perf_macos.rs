@@ -155,8 +155,10 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
     cpu.family = sysctl_u64("machdep.cpu.family").map(|v| format!("0x{v:X}"));
     cpu.model = sysctl_u64("machdep.cpu.model").map(|v| format!("0x{v:X}"));
     cpu.stepping = sysctl_u64("machdep.cpu.stepping").map(|v| v.to_string());
-    // 微码：Intel Mac 的 sysctl 可能不暴露该键，取不到保持 None
-    cpu.microcode = sysctl_u64("machdep.cpu.microcode_version").map(|v| format!("0x{v:X}"));
+    // 微码：Intel Mac 的 sysctl 可能不暴露该键；0 / 0xFFFFFFFF 为"未知"哨兵，取不到或哨兵都保持 None
+    cpu.microcode = sysctl_u64("machdep.cpu.microcode_version")
+        .filter(|v| *v != 0 && *v != 0xFFFF_FFFF)
+        .map(|v| format!("0x{v:X}"));
     cpu.sockets = Some(sysctl_u64("hw.packages").unwrap_or(1) as i64);
     cpu.physical_cores = sysctl_u64("hw.physicalcpu").map(|v| v as i64);
     cpu.logical_cores = sysctl_u64("hw.logicalcpu").map(|v| v as i64);

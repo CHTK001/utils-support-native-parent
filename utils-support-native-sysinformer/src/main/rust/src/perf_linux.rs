@@ -183,7 +183,27 @@ fn parse_cpuinfo() -> CpuInfo {
             "cpu family" if info.family.is_none() => info.family = Some(hex_text(v)),
             "model" if info.model.is_none() => info.model = Some(hex_text(v)),
             "stepping" if info.stepping.is_none() => info.stepping = Some(v.to_string()),
-            "microcode" if info.microcode.is_none() => info.microcode = Some(hex_text(v)),
+            "microcode" if info.microcode.is_none() => {
+                // /proc/cpuinfo 的 microcode 支持 0x 十六进制或十进制；0 / 0xFFFFFFFF / 0xFFFF_FFFF_FFFF_FFFF 是内核
+                // "无微码/未知"哨兵（云上、ARM 常见），当作 null，不把哨兵当真实版本冒充。
+                let raw = v.trim();
+                let num = raw
+                    .strip_prefix("0x")
+                    .or_else(|| raw.strip_prefix("0X"))
+                    .and_then(|h| u64::from_str_radix(h, 16).ok())
+                    .or_else(|| raw.parse::<u64>().ok());
+                match num {
+                    Some(n) if n != 0 && n != 0xFFFF_FFFF && n != 0xFFFF_FFFF_FFFF_FFFF => {
+                        info.microcode = Some(format!("0x{n:X}"));
+                    }
+                    Some(_) => {}
+                    None => {
+                        if !raw.is_empty() && !raw.eq_ignore_ascii_case("none") {
+                            info.microcode = Some(raw.to_string());
+                        }
+                    }
+                }
+            }
             "cpu MHz" if info.first_mhz.is_none() => info.first_mhz = v.parse().ok(),
             "flags" if info.flags.is_empty() || info.flags.len() < 8 => {
                 info.flags = v.split_whitespace().map(|s| s.to_string()).collect();
