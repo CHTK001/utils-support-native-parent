@@ -48,7 +48,7 @@
 | nmap | ✅ | ✅ | ✅ | ✅ | `native-nmap.yml` |
 | smb | ✅ | ✅ | ✅ | ✅ | `native-matrix.yml` |
 | link | — | ✅ | — | — | `native-link.yml`（Linux x86_64 原生 + linux-aarch64 交叉编译；Linux x86_64 `librust_link.so` 已入库；Windows/macOS 不支持） |
-| mail | ✅ | — | — | — | 本机构建 `rust_mail.dll` 已入库；Linux/macOS 未产出（无 CI / 后续补） |
+| mail | ✅ | ✅ | ✅ | ✅ | `native-mail.yml`（Windows x86_64 / Linux x86_64 门户测试 5/5；darwin 双架构为容器 `cargo zigbuild` 交叉产物，仅 `file`+导出符号断言，未在 macOS dlopen 运行） |
 | sqlite | ✅ | ✅ | ✅ | ✅ | `native-sqlite.yml` |
 | sysinformer | ✅ | ✅ | ✅ | ✅ | `native-sysinformer.yml` |
 | video-codec | ✅ | ✅ | ✅ | ✅ | `native-matrix.yml` |

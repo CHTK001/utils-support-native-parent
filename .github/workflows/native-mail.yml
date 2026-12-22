@@ -1,0 +1,252 @@
+name: native-mail
+
+# rust_mail（SMTP / POP3 / IMAP 线协议 cdylib）四平台构建 + 架构/导出符号断言。
+# 产物回填到分支 build/mail-native-artifacts，由维护者合并到 main。
+#
+# 平台矩阵（四个平台目录：windows-x86_64 / linux-x86_64 / darwin-x86_64 / darwin-aarch64）：
+#   windows-x86_64  原生 MSVC
+#   linux-x86_64    原生 gnu
+#   darwin-x86_64 / darwin-aarch64  ubuntu 上 cargo-zigbuild（zig 自带 Darwin libc 存根）
+# linux-aarch64 不在本模块平台目录内（仓库只收四个平台），不做构建腿。
+#
+# 校验：file 架构断言 → JNI 导出符号整 token 匹配（Windows/macOS 的 nm 不可靠）。
+# 四条腿都不跑 JVM 测试：原生库只做构建产物与符号齐全的证明，线协议行为由
+# MailServerPortalTest 在开发机的 Windows / Linux 上跑（见模块 docs/MODULE.md §2）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_back:
+        description: '构建通过后把四平台产物提交回仓库（默认否）'
+        required: false
+        type: boolean
+        default: false
+  push:
+    paths:
+      - 'utils-support-native-mail/**'
+      - '.github/workflows/native-mail.yml'
+  pull_request:
+    paths:
+      - 'utils-support-native-mail/**'
+      - '.github/workflows/native-mail.yml'
+
+concurrency:
+  group: mail-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runs-on: windows-2022
+            triple: x86_64-pc-windows-msvc
+            lib: rust_mail.dll
+            file_expect: 'PE32\+.*x86-64'
+            zigbuild: false
+          - platform: linux-x86_64
+            runs-on: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+            lib: librust_mail.so
+            file_expect: 'ELF 64-bit.*x86-64'
+            zigbuild: false
+          - platform: darwin-x86_64
+            runs-on: ubuntu-22.04
+            triple: x86_64-apple-darwin
+            lib: librust_mail.dylib
+            file_expect: 'Mach-O 64-bit.*x86_64'
+            zigbuild: true
+          - platform: darwin-aarch64
+            runs-on: ubuntu-22.04
+            triple: aarch64-apple-darwin
+            lib: librust_mail.dylib
+            # `file` 把 arm64 写成 arm64，目录名归一化为 aarch64
+            file_expect: 'Mach-O 64-bit.*arm64'
+            zigbuild: true
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runs-on }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          set -e
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.triple }}
+          rustc --version
+          cargo --version
+
+      - name: Install zig + cargo-zigbuild (macOS cross)
+        if: matrix.zigbuild == true
+        run: |
+          set -e
+          python3 -m pip install --user --upgrade "cargo-zigbuild==0.19.8"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          python3 -m ziglang version
+          cargo zigbuild --version
+
+      - name: Build (cargo zigbuild, macOS cdylib)
+        if: matrix.zigbuild == true
+        run: |
+          cargo zigbuild --release --target ${{ matrix.triple }} \
+            --manifest-path utils-support-native-mail/src/main/rust/Cargo.toml
+          LIB="utils-support-native-mail/src/main/rust/target/${{ matrix.triple }}/release/${{ matrix.lib }}"
+          test -f "$LIB" || {
+            echo "ASSERT FAIL missing artifact: $LIB"
+            find utils-support-native-mail -name '${{ matrix.lib }}' -print || true
+            exit 1
+          }
+          echo "CARGO_LIB=$LIB" >> "$GITHUB_ENV"
+          ls -la "$LIB"
+
+      - name: Build (cargo release, cdylib)
+        if: matrix.zigbuild != true
+        run: |
+          cargo build --release --target ${{ matrix.triple }} \
+            --manifest-path utils-support-native-mail/src/main/rust/Cargo.toml
+          LIB="utils-support-native-mail/src/main/rust/target/${{ matrix.triple }}/release/${{ matrix.lib }}"
+          test -f "$LIB" || {
+            echo "ASSERT FAIL missing artifact: $LIB"
+            find utils-support-native-mail -name '${{ matrix.lib }}' -print || true
+            exit 1
+          }
+          echo "CARGO_LIB=$LIB" >> "$GITHUB_ENV"
+          ls -la "$LIB"
+
+      - name: Stage artifact into resources
+        run: |
+          LIB="$CARGO_LIB"
+          test -f "$LIB" || { echo "ASSERT FAIL missing artifact: $LIB"; exit 1; }
+          DEST="utils-support-native-mail/src/main/resources/native/${{ matrix.platform }}"
+          mkdir -p "$DEST"
+          cp "$LIB" "$DEST/${{ matrix.lib }}"
+          echo "LIB_PATH=$DEST/${{ matrix.lib }}" >> "$GITHUB_ENV"
+          ls -la "$DEST"
+
+      - name: Stage artifact for upload
+        # 只上传本平台这一份：上传整个 resources/native 会把 checkout 里
+        # 已入库的其它平台二进制一起带走，merge-multiple 时同名互相覆盖。
+        run: |
+          rm -rf stage
+          mkdir -p stage/native/${{ matrix.platform }}
+          cp "$LIB_PATH" stage/native/${{ matrix.platform }}/
+          ls -la stage/native/${{ matrix.platform }}
+
+      - name: Check architecture
+        if: matrix.runs-on == 'ubuntu-22.04'
+        run: |
+          file "$LIB_PATH"
+          file "$LIB_PATH" | grep -qE '${{ matrix.file_expect }}' \
+            || { echo "ASSERT FAIL architecture mismatch, expected /${{ matrix.file_expect }}/"; exit 1; }
+          echo "ASSERT ok   architecture /${{ matrix.file_expect }}/"
+
+      - name: Check exports
+        # 不用 nm：Windows Git Bash 的 nm 不解析 PE/COFF。对二进制做整 token
+        # 匹配；Mach-O 的 C 符号带前导下划线，匹配集合并入「去掉一个前导下划线」的形式。
+        run: |
+          LC_ALL=C tr -c 'A-Za-z0-9_' '\n' < "$LIB_PATH" | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols.txt"
+          sed -e 's/^_//' "$RUNNER_TEMP/symbols.txt" \
+            | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols_norm.txt"
+          cat "$RUNNER_TEMP/symbols.txt" "$RUNNER_TEMP/symbols_norm.txt" \
+            | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols_match.txt"
+          {
+            echo "### ${{ matrix.platform }} 导出的标识符（前 40 个，共 $(wc -l < "$RUNNER_TEMP/symbols.txt") 个）"
+            echo '```'
+            head -40 "$RUNNER_TEMP/symbols.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for sym in \
+            Java_com_chua_mail_support_bridge_RustMailBridge_nativeSupported \
+            Java_com_chua_mail_support_bridge_RustMailBridge_nativeVersion \
+            Java_com_chua_mail_support_bridge_RustMailBridge_open \
+            Java_com_chua_mail_support_bridge_RustMailBridge_start \
+            Java_com_chua_mail_support_bridge_RustMailBridge_stop \
+            Java_com_chua_mail_support_bridge_RustMailBridge_close \
+            Java_com_chua_mail_support_bridge_RustMailBridge_getPort \
+            Java_com_chua_mail_support_bridge_RustMailBridge_isRunning \
+            Java_com_chua_mail_support_bridge_RustMailBridge_getActiveConnections; do
+            if grep -qxF -- "$sym" "$RUNNER_TEMP/symbols_match.txt"; then
+              echo "ASSERT ok   export $sym"
+            else
+              echo "ASSERT FAIL missing export: $sym"
+              exit 1
+            fi
+          done
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}-mail
+          path: stage/native
+          if-no-files-found: error
+
+  collect:
+    name: commit artifacts back
+    needs: build
+    if: >-
+      always()
+      && (github.event_name == 'push'
+          || (github.event_name == 'workflow_dispatch' && inputs.commit_back))
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-mail'
+          path: dl
+          merge-multiple: true
+      - name: Report build outcome per platform
+        run: |
+          {
+            echo "### 已回填的产物"
+            echo '```'
+            find dl \( -name '*.so' -o -name '*.dll' -o -name '*.dylib' \) 2>/dev/null | sed 's#^dl/##' || true
+            echo '```'
+            echo ""
+            echo "build job: ${{ needs.build.result }}；产物推送到分支 \`build/mail-native-artifacts\`，请维护者合并回 main。"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Place artifacts and push branch
+        env:
+          ARTIFACT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          set +o pipefail
+          LOG="$RUNNER_TEMP/commit.log"
+          BRANCH="build/mail-native-artifacts"
+          REPO_DIR="utils-support-native-mail/src/main/resources/native"
+          {
+            mkdir -p "$REPO_DIR"
+            cp -R dl/. "$REPO_DIR/"
+            git config user.name "github-actions[bot]"
+            git config user.email "actions@users.noreply.github.com"
+            git add "$REPO_DIR"
+            if git diff --cached --quiet; then
+              echo "产物与仓库一致，无需提交"
+            else
+              echo "产物有变化（入库产物与本次源码构建不一致）："
+              git diff --cached --stat
+              git commit -m "由 native-mail workflow 自动回填多平台动态库"
+              git push --force \
+                "https://x-access-token:${ARTIFACT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+                "HEAD:refs/heads/${BRANCH}"
+            fi
+          } 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          echo "----- 提交结果（退出码 $rc）-----"
+          cat "$LOG"
+          exit "$rc"
