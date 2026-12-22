@@ -1,0 +1,238 @@
+name: native-image-processor
+
+# 四平台交叉编译 + 导出符号断言 + 架构断言 + 运行时冒烟（真加载库并做一次 resize）。
+# 产物回填到分支 build/image-processor-native-artifacts，由维护者合并回 main。
+#
+# 本模块 Rust 源在 src/main/rust，产物目录 src/main/resources/native/<平台>/。
+# build.sh 负责交叉编译与搬运，四平台参数与 native-matrix 一致。
+#
+# 为什么需要这条 CI：此前 Windows 上的 image_processor.dll 是本地调试产物，
+# 其余三平台没有任何二进制；README 写明「部署方按平台放」，实际上没人放，
+# 于是非 Windows 主机上 ImageProcessors 门户静默回退到纯 Java 实现。
+# 这条工作流把四平台补齐，并用真调用证明每个平台上的库确实能处理图像。
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_back:
+        description: '构建通过后把四平台产物提交回仓库（默认否）'
+        required: false
+        type: boolean
+        default: false
+  push:
+    paths:
+      - 'utils-support-native-image-processor/**'
+      - 'tools/image-processor-accept/**'
+      - '.github/workflows/native-image-processor.yml'
+  pull_request:
+    paths:
+      - 'utils-support-native-image-processor/**'
+      - 'tools/image-processor-accept/**'
+      # workflow 文件自身也在 paths 里：只改 CI 定义的 PR 同样得跑一遍，
+      # 否则 CI 配置变更会未经检验就合入。
+      - '.github/workflows/native-image-processor.yml'
+
+concurrency:
+  # group 带事件类型：手动触发的 run 不会被随后的 push 取消。
+  group: image-processor-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runs-on: windows-2022
+            build_os: windows
+            build_arch: x86_64
+            lib: image_processor.dll
+            file_expect: 'PE32\+.*x86-64'
+            smoke: true
+          - platform: linux-x86_64
+            runs-on: ubuntu-22.04
+            build_os: linux
+            build_arch: x86_64
+            lib: libimage_processor.so
+            file_expect: 'ELF 64-bit.*x86-64'
+            smoke: true
+          - platform: darwin-x86_64
+            # 用 macos-15-intel（原生 Intel x86_64）才能真 dlopen x86_64 dylib；
+            # 跑在 macos-15(arm64) 上只能做导出+架构断言。
+            runs-on: macos-15-intel
+            build_os: darwin
+            build_arch: x86_64
+            lib: libimage_processor.dylib
+            file_expect: 'Mach-O 64-bit.*x86_64'
+            smoke: true
+          - platform: darwin-aarch64
+            runs-on: macos-15
+            build_os: darwin
+            build_arch: aarch64
+            lib: libimage_processor.dylib
+            file_expect: 'Mach-O 64-bit.*arm64'
+            smoke: true
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runs-on }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          chmod +x utils-support-native-image-processor/src/main/rust/build.sh
+          ./utils-support-native-image-processor/src/main/rust/build.sh \
+            "${{ matrix.build_os }}" "${{ matrix.build_arch }}" release
+
+      - name: Verify artifact exists
+        run: |
+          path="utils-support-native-image-processor/src/main/resources/native/${{ matrix.platform }}/${{ matrix.lib }}"
+          test -f "$path" || { echo "ASSERT FAIL missing artifact: $path"; exit 1; }
+          ls -la "$path"
+          echo "LIB_PATH=$path" >> "$GITHUB_ENV"
+
+      - name: Check exports
+        # 整 token 精确匹配：本库导出的是 C ABI（非 JNI），名字即 process_image 等。
+        # 不用子串搜索——子串会把 process_image 的期望在只存在 process_image_shared
+        # 时误判为存在。
+        # LC_ALL=C 对 tr/sort 都必须加：macOS 的 BSD tr 在 UTF-8 locale 下遇到
+        # 二进制里的非法多字节序列会报 "Illegal byte sequence" 并非 0 退出。
+        # Mach-O 的 C 符号带一个前导下划线，故并入「去掉一个前导下划线」的形式。
+        run: |
+          LC_ALL=C tr -c 'A-Za-z0-9_' '\n' < "$LIB_PATH" | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols.txt"
+          sed -e 's/^_//' "$RUNNER_TEMP/symbols.txt" \
+            | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols_norm.txt"
+          cat "$RUNNER_TEMP/symbols.txt" "$RUNNER_TEMP/symbols_norm.txt" \
+            | LC_ALL=C sort -u > "$RUNNER_TEMP/symbols_match.txt"
+          {
+            echo "### ${{ matrix.platform }} 导出的标识符（前 40 个，共 $(wc -l < "$RUNNER_TEMP/symbols.txt") 个）"
+            echo '```'
+            head -40 "$RUNNER_TEMP/symbols.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for sym in process_image process_image_shared free_result image_processor_abi_version; do
+            if grep -qxF -- "$sym" "$RUNNER_TEMP/symbols_match.txt"; then
+              echo "ASSERT ok   export $sym"
+            else
+              echo "ASSERT FAIL missing export: $sym"
+              exit 1
+            fi
+          done
+          # 负例对照：必然不存在的名字必须查不到，证明上面的检查不是恒真
+          if grep -qxF -- "image_processor_no_such_symbol" "$RUNNER_TEMP/symbols_match.txt"; then
+            echo "ASSERT FAIL 负例对照命中了不存在的符号，检查无效"
+            exit 1
+          fi
+          echo "ASSERT ok   negative control"
+
+      - name: Check architecture
+        run: |
+          file "$LIB_PATH"
+          file "$LIB_PATH" | grep -qE '${{ matrix.file_expect }}' \
+            || { echo "ASSERT FAIL architecture mismatch, expected /${{ matrix.file_expect }}/"; exit 1; }
+          echo "ASSERT ok   architecture"
+          if [ "${{ matrix.build_os }}" = "darwin" ]; then
+            lipo -info "$LIB_PATH"
+            lipo -archs "$LIB_PATH"
+          fi
+
+      - name: Runtime smoke (dlopen + resize + shared-memory protocol)
+        # 判据是「功能跑通」而非「符号存在」：
+        #   1) abi_version == 2；
+        #   2) process_image 对一张 64×64 PNG 做 resize，输出必须是 32×32 的真 PNG；
+        #   3) free_result 释放后不崩；
+        #   4) process_image_shared 先返回「容量不足」的负值，扩容后成功；
+        #   5) 未知 op 必须被显式拒绝（返回空指针），不能伪造原图。
+        # 脚本在仓库 tools/image-processor-accept/smoke.py，本地与 CI 共用同一份，
+        # 避免两处判据漂移。
+        if: matrix.smoke != false
+        run: |
+          python3 -X utf8 tools/image-processor-accept/smoke.py "$(pwd)/$LIB_PATH"
+
+      - name: Stage artifact for upload
+        run: |
+          rm -rf stage
+          mkdir -p stage/native/${{ matrix.platform }}
+          cp "$LIB_PATH" stage/native/${{ matrix.platform }}/
+          ls -la stage/native/${{ matrix.platform }}
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}-image-processor
+          path: stage/native
+          if-no-files-found: error
+
+  collect:
+    name: commit artifacts back
+    needs: build
+    if: >-
+      always()
+      && (github.event_name == 'push'
+          || (github.event_name == 'workflow_dispatch' && inputs.commit_back))
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-image-processor'
+          path: dl
+          merge-multiple: true
+      - name: Report build outcome per platform
+        run: |
+          {
+            echo "### 已回填的产物"
+            echo '```'
+            find dl -name '*.so' -o -name '*.dylib' -o -name '*.dll' 2>/dev/null | sed 's#^dl/##' || true
+            echo '```'
+            echo ""
+            echo "build job: ${{ needs.build.result }}；产物推送到分支 \`build/image-processor-native-artifacts\`，请维护者合并回 main。"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Place artifacts and push branch
+        env:
+          ARTIFACT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 保留 set +e 以便失败时也把日志打出来，但末尾显式 exit "$rc" 透传真实退出码，
+          # 不让 push 失败被尾随的 cat 掩盖成 success。
+          set +e
+          LOG="$RUNNER_TEMP/commit.log"
+          BRANCH="build/image-processor-native-artifacts"
+          REPO_DIR="utils-support-native-image-processor/src/main/resources/native"
+          {
+            git config user.name  "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            # 产物分支只承载动态库，不跟 main 的其它文件（含 .github/workflows/*）：
+            # 基于本次 checkout 的 main 树强推会带上 workflow 改动，
+            # 而 GITHUB_TOKEN 无 workflows 写权限会被拒。
+            git fetch --quiet origin "$BRANCH" 2>/dev/null
+            if git rev-parse --verify -q "origin/$BRANCH" >/dev/null; then
+              git checkout -q -B "$BRANCH" "origin/$BRANCH"
+            else
+              git checkout -q --orphan "$BRANCH"
+              git rm -rq --cached . 2>/dev/null
+            fi
+            rm -rf "$REPO_DIR"
+            mkdir -p "$REPO_DIR"
+            cp -R dl/. "$REPO_DIR/"
+            git add "$REPO_DIR"
+            if git diff --cached --quiet; then
+              echo "产物与仓库一致，无需提交"
+            else
+              echo "产物有变化（入库产物与本次源码构建不一致）："
+              git diff --cached --stat
+              git commit -q -m "由 native-image-processor workflow 自动回填多平台动态库"
+              git push --force \
+                "https://x-access-token:${ARTIFACT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+                "HEAD:refs/heads/${BRANCH}"
+            fi
+          } 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          echo "----- 提交结果（退出码 $rc）-----"
+          cat "$LOG"
+          exit "$rc"

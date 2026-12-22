@@ -37,11 +37,13 @@ if (processor.available()) {
 
 ## 原生库从哪来
 
-本模块**不内置** `image_processor` 二进制（仓库内没有它的 Rust 源码与产物）。
-部署方按平台把它放到 `src/main/resources/native/<平台>/`，或放到
-`NativeLoader` 的搜索路径（`java.library.path`、`~/.native/` 等）。
+本模块**自带**四平台产物：`src/main/resources/native/{windows-x86_64,linux-x86_64,darwin-x86_64,darwin-aarch64}/`，
+由 `.github/workflows/native-image-processor.yml` 在各自 runner 上构建并校验（导出符号 + 架构 + 真调用 resize）。
 
-加载失败时：
+Rust 源在 `src/main/rust/`（`process_image` / `process_image_shared` / `free_result` / `image_processor_abi_version`）。
+产物回填到分支 `build/image-processor-native-artifacts`，由维护者合并回 main。
+
+产物缺失或平台不匹配时：
 
 - `NativeImageProcessor.available()` 返回 `false`
 - 门户自动降级到其它 `ImageProcessor` 实现（JDK/AWT）
