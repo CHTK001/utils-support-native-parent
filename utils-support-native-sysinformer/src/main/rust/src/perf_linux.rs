@@ -699,6 +699,74 @@ fn apply_nvme_smart_linux(d: &mut Disk, bn: &str) {
     }
 }
 
+/// 从分区名推整盘名：`vda2→vda`、`sda1→sda`、`nvme0n1p2→nvme0n1`（去掉尾部数字，nvme 再去掉尾部 p）。
+fn whole_from_partition_name(name: &str) -> Option<String> {
+    let pos = name.rfind(|c: char| !c.is_ascii_digit())?;
+    let (head, tail) = name.split_at(pos + 1);
+    if tail.is_empty() || head.len() < 2 {
+        return None;
+    }
+    let h = head.trim_end_matches('p');
+    if h.is_empty() {
+        None
+    } else {
+        Some(h.to_string())
+    }
+}
+
+/// 判断 `/sys/block/<w>` 是整盘（存在且不是分区）。
+fn is_whole_disk(w: &str) -> bool {
+    let p = Path::new("/sys/block").join(w);
+    p.exists() && !p.join("partition").exists()
+}
+
+/// 沿 dm/md/loop 的 `/sys/block/<dev>/slaves` 递归回溯到整盘（最多 4 层，避免环）。
+fn resolve_dm_whole(name: &str, depth: u32) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    let slaves_dir = Path::new("/sys/block").join(name).join("slaves");
+    for s in list_dir(slaves_dir.to_string_lossy().as_ref()) {
+        let sn = s.file_name()?.to_string_lossy().to_string();
+        if let Some(w) = whole_from_partition_name(&sn) {
+            if is_whole_disk(&w) {
+                return Some(w);
+            }
+        }
+        if let Some(w) = resolve_dm_whole(&sn, depth + 1) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// 把挂载设备（`/proc/mounts` 去掉 `/dev/` 前缀的串）解析到所属整盘名：
+/// 直接分区走 `part_parent`；`mapper/<lv>`、`dm-N`、`md-N`、`vg-*` 等经 `/dev/mapper` 符号链接与
+/// `/sys/block/*/slaves` 递归回溯到物理整盘。
+fn resolve_mount_disk(dev: &str, part_parent: &HashMap<String, String>) -> Option<String> {
+    let base = if let Some(lv) = dev.strip_prefix("mapper/") {
+        fs::canonicalize(format!("/dev/mapper/{lv}"))
+            .ok()?
+            .file_name()?
+            .to_string_lossy()
+            .to_string()
+    } else {
+        dev.rsplit('/').next().unwrap_or(dev).to_string()
+    };
+    if let Some(w) = part_parent.get(&base) {
+        return Some(w.clone());
+    }
+    // 先尝试 dm/md/loop 栈回溯到物理整盘（dm- 已被 skip_block 排除为独立盘，必须归到 vda 这类父盘）；
+    // 找不到 slaves 才把 base 当作真实整盘本身（无分区直挂）。
+    if let Some(w) = resolve_dm_whole(&base, 0) {
+        return Some(w);
+    }
+    if is_whole_disk(&base) {
+        return Some(base);
+    }
+    None
+}
+
 /// 汇总磁盘字段。
 fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
     // 挂载点：设备名 → 挂载点列表
@@ -725,6 +793,13 @@ fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
                     part_parent.insert(pn, bn.clone());
                 }
             }
+        }
+    }
+    // 预解析：每个挂载设备 → 所属整盘名（覆盖直接分区 + dm/md/LVM/mapper 递归 slaves）
+    let mut disk_mounts: HashMap<String, Vec<String>> = HashMap::new();
+    for (dev, mps) in &mounts {
+        if let Some(w) = resolve_mount_disk(dev, &part_parent) {
+            disk_mounts.entry(w).or_default().extend(mps.iter().cloned());
         }
     }
     // 磁盘元数据全部走 sysfs / 设备节点直读（不再调用 lsblk）；仅 SMART 为可选外部增强
@@ -770,16 +845,12 @@ fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
         let fw = read_trim(devdir.join("firmware_rev")).or_else(|| read_trim(devdir.join("rev")));
         d.firmware = fw.filter(|s| !s.is_empty());
         d.partition_style = partition_style_of(&bn);
-        // 卷 / 挂载点
+        // 卷 / 挂载点（分区直连 + dm/md/LVM 已在 disk_mounts 归并到整盘）
         let mut volumes: Vec<String> = Vec::new();
-        for (part, parent) in &part_parent {
-            if parent == &bn {
-                if let Some(mps) = mounts.get(part) {
-                    for mp in mps {
-                        if !volumes.contains(mp) {
-                            volumes.push(mp.clone());
-                        }
-                    }
+        if let Some(mps) = disk_mounts.get(&bn) {
+            for mp in mps {
+                if !volumes.contains(mp) {
+                    volumes.push(mp.clone());
                 }
             }
         }
