@@ -19,7 +19,8 @@
 | `utils-support-native-libjpeg-turbo` | libjpeg-turbo TurboJPEG（SIMD JPEG 编解码，FFM） | **25** | `utils-support-image-starter` |
 | `utils-support-native-needle` | Needle 工具调用 / 结构化抽取引擎（cactus-compute，FFM） | **25** | `utils-support-deeplearning-needle-starter` |
 | `utils-support-native-nmap` | Nmap 扫描 API + native 库（JNI），`NmapScanner` / `NmapSpi` | 1.8 | `utils-support-common-starter`（契约） |
-| `utils-support-native-link` | 链路层通用对象（MAC/以太网帧/VLAN/网卡）与 socket 风格原始帧收发（Linux AF_PACKET，Rust JNI） | **25** | 无（按需直接引用） |
+| `utils-support-native-link` | common `LinkSocket` 门户的 native 实现（Linux AF_PACKET 原始帧 Rust JNI；Windows 邻居表 ARP 预过滤）+ ARP 预过滤 | **25** | `utils-support-common-starter`（门户/契约，按需直接引用本模块取得 native 实现） |
+| `utils-support-native-mail` | common `Server` 门户的邮件服务器 native 实现（SMTP / POP3 / IMAP 线协议 Rust JNI，存储经 common `Engine` 契约落库） | **25** | `utils-support-common-starter`（`Server` 门户 / `Engine`）、`utils-support-datasource-starter`（Engine SPI 内置实现）；部署侧按坐标直接引用 |
 | `utils-support-native-smb` | SMB2/3 服务端 Rust native 库（smb-server crate，FFM） | **25** | `utils-support-smb-starter` |
 | `utils-support-native-sqlite` | SQLite update_hook 原生动态库（环形缓冲 + JSON 事件） | 1.8 | `utils-support-sqlite-starter`、`spring-api-support-system-starter` |
 | `utils-support-native-video-codec` | H.264/H.265/H.266 编解码（JNI） | 1.8 | `utils-support-example-starter` |
@@ -46,7 +47,8 @@
 | metrics | — | ✅ | ✅ | ✅ | `native-matrix.yml`（Windows 腿已按设计移除：Win 指标由 `sysinformer` 提供，见 workflow `exclude`） |
 | nmap | ✅ | ✅ | ✅ | ✅ | `native-nmap.yml` |
 | smb | ✅ | ✅ | ✅ | ✅ | `native-matrix.yml` |
-| link | — | ✅ | — | — | `cargo build --release`（Linux x86_64 已入库 `native/linux-x86_64/librust_link.so`；Windows/macOS 不支持） |
+| link | — | ✅ | — | — | `native-link.yml`（Linux x86_64 原生 + linux-aarch64 交叉编译；Linux x86_64 `librust_link.so` 已入库；Windows/macOS 不支持） |
+| mail | ✅ | — | — | — | 本机构建 `rust_mail.dll` 已入库；Linux/macOS 未产出（无 CI / 后续补） |
 | sqlite | ✅ | ✅ | ✅ | ✅ | `native-sqlite.yml` |
 | sysinformer | ✅ | ✅ | ✅ | ✅ | `native-sysinformer.yml` |
 | video-codec | ✅ | ✅ | ✅ | ✅ | `native-matrix.yml` |
@@ -70,7 +72,7 @@ x86_64 dylib 无法 dlopen），属设计内。
   `IOException`。只补 `.so`/`.dylib` 无法被 Java 侧加载，需先改造桥接层的库名与资源目录解析。
 - **needle**：仓库内没有 native 源码，能力来自上游 crate，不产出动态库。
 - **cuda**：只做运行时环境检测，不分发动库。
-- **link**：已完成 Java 链路层对象（`LinkAddress` / `LinkVlanTag` / `LinkFrame` / `LinkDevice` / `LinkSocketOptions`）与 `LinkSocket` + Rust JNI（Linux `AF_PACKET`，接收用 `PACKET_AUXDATA` 还原 802.1Q/802.1ad）；Linux x86_64 `.so` 已入库，容器 root/CAP_NET_RAW 回环验证通过；Windows/macOS 明确返回不支持。
+- **link**：已完成 Java 链路层对象（`LinkAddress` / `LinkVlanTag` / `LinkFrame` / `LinkDevice` / `LinkSocketOptions`）与 `LinkSocket` + Rust JNI（Linux `AF_PACKET`，接收用 `PACKET_AUXDATA` 还原 802.1Q/802.1ad）；Linux x86_64 `.so` 已入库，容器 root/CAP_NET_RAW 回环验证通过；新增 `native-link.yml`（Linux x86_64 原生 + linux-aarch64 交叉编译，CI 内 root 回环冒烟）；Windows/macOS 明确返回不支持。
 
 ## 编译级别与运行时要求
 

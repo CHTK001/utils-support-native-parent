@@ -36,6 +36,7 @@
 | 聚合子模块 utils-support-native-anydoc | 支持 | 构建清单 modules/workspaces：utils-support-native-anydoc |
 | 聚合子模块 utils-support-native-iperf | 支持 | 构建清单 modules/workspaces：utils-support-native-iperf |
 | 聚合子模块 utils-support-native-link | 支持 | 构建清单 modules/workspaces：utils-support-native-link（链路层通用对象 + Linux AF_PACKET 原始帧 LinkSocket，Rust JNI）；Java 门户测试 8/8 |
+| 聚合子模块 utils-support-native-mail | 支持 | 构建清单 modules/workspaces：utils-support-native-mail（SMTP/POP3/IMAP 邮件服务器，Rust JNI cdylib `rust_mail`，存储经 common `Engine` 契约）|
 
 ## 3. SPI 支持矩阵
 
@@ -62,4 +63,4 @@
 - 关键类/入口：未识别到显式入口类（见 §2 扫描范围）
 - 当前有效口径：SPI 口径：ServiceProvider + META-INF/extensions 索引 + @Spi，名称规范化大写（全局 §SPI 口径）；直接依赖 0 个内部模块
 - 易踩坑：本仓库为 native 二进制资产仓库，无 Spring Boot 宿主；`native` profile 默认跳过，只有模块声明 `chua.native.mainClass` 且把 `chua.native.skip` 置 `false` 时才会真正调用 native-image。
-- 最近一次大任务结论：2026-12-16 补 GraalVM 双形态 Maven 契约（native profile），默认构建不变；2026-12-21 新增 `utils-support-native-link`（链路层对象 `LinkAddress`/`LinkVlanTag`/`LinkFrame`/`LinkDevice`/`LinkSocketOptions` + `LinkSocket`；Rust crate `rust_link` 在 Linux 上走 `AF_PACKET` 原始帧 socket，接收启用 `PACKET_AUXDATA` 还原 802.1Q/802.1ad 标签；其他平台明确 `isSupported=false` → Java 抛 IOException；JNI 句柄高 32 位 ifindex + 低 32 位 fd，无跨边界堆状态；模块 Java 测试 8/8；容器 `mvn-build` 构建 `librust_link.so` 291280B 已入库，root/CAP_NET_RAW 回环验证 `LIVE_LINK_OK`）
+- 最近一次大任务结论：2026-12-16 补 GraalVM 双形态 Maven 契约（native profile），默认构建不变；2026-12-21 新增 `utils-support-native-link`（链路层对象 `LinkAddress`/`LinkVlanTag`/`LinkFrame`/`LinkDevice`/`LinkSocketOptions` + `LinkSocket`；Rust crate `rust_link` 在 Linux 上走 `AF_PACKET` 原始帧 socket，接收启用 `PACKET_AUXDATA` 还原 802.1Q/802.1ad 标签；其他平台明确 `isSupported=false` → Java 抛 IOException；JNI 句柄高 32 位 ifindex + 低 32 位 fd，无跨边界堆状态；模块 Java 测试 8/8；容器 `mvn-build` 构建 `librust_link.so` 291280B 已入库，root/CAP_NET_RAW 回环验证 `LIVE_LINK_OK`；新增 `.github/workflows/native-link.yml` 做 linux-x86_64 原生 + linux-aarch64 交叉编译、JNI 导出/架构校验与 root 回环冒烟，回填分支 `build/link-native-artifacts`）

@@ -43,6 +43,7 @@
         <module>utils-support-native-papersharp</module>
         <module>utils-support-native-anydoc</module>
         <module>utils-support-native-iperf</module>
+        <module>utils-support-native-mail</module>
 </modules>
 
     <repositories>

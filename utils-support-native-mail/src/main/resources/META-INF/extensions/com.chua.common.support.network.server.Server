@@ -1,0 +1,3 @@
+smtp=com.chua.mail.support.server.SmtpServer
+pop3=com.chua.mail.support.server.Pop3Server
+imap=com.chua.mail.support.server.ImapServer

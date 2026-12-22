@@ -2,21 +2,21 @@
 
 ## 1. 模块说明
 
-- 一句话定位：链路层（Ethernet L2）通用对象封装与 socket 风格原始帧收发底层：`LinkAddress` / `LinkVlanTag` / `LinkFrame` / `LinkDevice` / `LinkSocketOptions` / `LinkSocket` + Rust JNI `rust_link`（原始帧：Linux `AF_PACKET`；**邻居表读取：Linux + Windows**；原始帧在 Windows/macOS 明确不支持）
-- 依赖方向：上游 `utils-support-common-starter`（`NativeLoader` / `NativeUtils`）；下游无模块 POM 声明依赖，可由部署侧按坐标直接引用
-- 边界：提供链路层对象模型与原始帧 socket 底层，以及**基于该底层的一个具体协议实现**（ARP 主机预过滤，供 scatter route 的候选筛选用）；仍不实现抓包分析、路由与应用层连接，也不把 LLDP 等其它 L2 协议收进来；不依赖 Spring
-- 装配入口：无 Spring 装配；`LinkSocket.isAvailable()` / `LinkSocket.open(LinkSocketOptions)` 与 JNI `RustLinkBridge`；`ArpScatterHostPrefilter` 以 SPI 名 `arp` 登记
-- 协作契约：`META-INF/extensions/com.chua.common.support.scatter.prefilter.ScatterHostPrefilter`（`arp=com.chua.link.support.ArpScatterHostPrefilter`）；Java 对象可独立于 native 使用（`LinkFrame` / `LinkAddress` / `LinkVlanTag` 纯 Java 全平台可用）
+- 一句话定位：common 的 `LinkSocket` 门户的 **native 实现**（Rust JNI `rust_link`）——`NativeLinkSocketProvider`（SPI `native`）+ `NativeLinkSocket` + ARP 主机预过滤；纯 Java 链路层对象（`LinkAddress` / `LinkEtherType` / `LinkVlanTag` / `LinkFrame` / `LinkDevice` / `LinkSocketOptions`）与门户 `LinkSocket` 已下沉 `utils-support-common-starter` 的 `com.chua.common.support.network.link`，本模块不重复实现。
+- 依赖方向：上游 `utils-support-common-starter`（`LinkSocket` 门户 / `LinkSocketProvider` SPI / `NativeLoader` / `NativeUtils`）；下游无模块 POM 声明依赖，可由部署侧按坐标直接引用
+- 边界：只做「原始帧 socket 的原生实现」与「基于该实现的一个具体协议实现」（ARP 主机预过滤，供 scatter route 候选筛选）；通用对象与门户归 common，本模块不重复；仍不实现抓包分析、路由与应用层连接，也不把 LLDP 等其它 L2 协议收进来；不依赖 Spring
+- 装配入口：无 Spring 装配；`LinkSocket.isAvailable()` / `LinkSocket.open(LinkSocketOptions)` 经 `NativeServices.get(LinkSocketProvider)` 找到本模块的 `NativeLinkSocketProvider`（SPI `native`，索引 `META-INF/extensions/com.chua.common.support.network.link.LinkSocketProvider`）；JNI 为 `RustLinkBridge`；`ArpScatterHostPrefilter` 以 SPI 名 `arp` 登记
+- 协作契约：`META-INF/extensions/com.chua.common.support.scatter.prefilter.ScatterHostPrefilter`（`arp=com.chua.link.support.ArpScatterHostPrefilter`）与 `META-INF/extensions/com.chua.common.support.network.link.LinkSocketProvider`（`native=com.chua.link.support.NativeLinkSocketProvider`）；调用方只依赖 common 门户，不 import 本模块实现类
 - 协作契约（与相邻模块）：`ArpScatterHostPrefilter` 实现 `utils-support-common-starter` 的 `ScatterHostPrefilter` 门户，只作 scatter route 的**预过滤**（只减不增、fail-open）；ARP 帧由本模块用 `LinkSocket` 自行构造，不另设 native 模块
 
 ## 2. 功能矩阵
 
 | 功能 | 状态 | 依据 |
 | --- | --- | --- |
-| MAC 地址值对象（解析/格式化/广播/组播/本地管理位） | 支持 | `LinkAddress`；`LinkFrameTest` 4/4 覆盖 |
-| 以太网 II 帧编解码 + 802.1Q/802.1ad VLAN 标签栈 | 支持 | `LinkFrame.parse/toBytes`、`LinkVlanTag`、`LinkEtherType`；`LinkFrameTest` 往返断言 |
-| 网卡枚举（名称/索引/MAC/MTU/状态） | 支持 | `LinkDevice.list/find`；`LinkSocketTest` 通过 |
-| socket 风格原始帧 API（open/send/receive/setPromiscuous/close） | 支持 | `LinkSocket` + `RustLinkBridge`；Windows 平台不可用时抛 IOException，Linux 目标经 `cargo check` 通过 |
+| MAC 地址值对象（解析/格式化/广播/组播/本地管理位） | 支持（归 common） | `com.chua.common.support.network.link.LinkAddress`；common `LinkFrameTest` 4/4 |
+| 以太网 II 帧编解码 + 802.1Q/802.1ad VLAN 标签栈 | 支持（归 common） | common `LinkFrame.parse/toBytes`、`LinkVlanTag`、`LinkEtherType`；`LinkFrameTest` 往返断言 |
+| 网卡枚举（名称/索引/MAC/MTU/状态） | 支持（归 common） | common `LinkDevice.list/find`；`LinkSocketPortalTest` 通过 |
+| socket 风格原始帧门户（open/send/receive/setPromiscuous/close） | 支持 | common `LinkSocket` 门户 + 本模块 `NativeLinkSocketProvider`（SPI `native`）/ `NativeLinkSocket`；容器真机 `LINK_PORTAL_OK` |
 | Linux `AF_PACKET` 原生实现 | 支持 | `src/main/rust/src/lib.rs`（`socket(AF_PACKET, SOCK_RAW|SOCK_CLOEXEC)`、bind、sendto、poll+recvmsg、PACKET_AUXDATA VLAN 还原、PACKET_ADD/DROP_MEMBERSHIP、PACKET_IGNORE_OUTGOING） |
 | Windows / macOS 原始链路层帧 | 不支持 | 需要 Npcap/BPF 与提权，本模块诚实返回 unsupported（`isSupported=false`，`LinkSocket.open` 抛 IOException），不伪造 |
 | **Windows 邻居表读取（ARP 预过滤用）** | **支持** | `src/main/rust/src/neighbor.rs` 直接 link `iphlpapi` 的 `GetIpNetTable`（零额外 crate）+ UDP 批量触发；解析 stride=24、`dwAddr` @16，只保留有真实 MAC 的条目；本机 Windows 实测 `MISSED=0 PASS`，保留 104/254 候选、单轮 801~2408ms |
@@ -31,6 +31,7 @@
 | SPI 接口 | 别名 | 实现类 | 所在模块 | 状态 | 依据 |
 | --- | --- | --- | --- | --- | --- |
 | ScatterHostPrefilter 门户实现 | `arp` | `com.chua.link.support.ArpScatterHostPrefilter` | utils-support-native-link | 支持 | 见 `META-INF/extensions/com.chua.common.support.scatter.prefilter.ScatterHostPrefilter`；链路层不可用时 `available()=false`，遮蔽为空、fail-open |
+| `com.chua.common.support.network.link.LinkSocketProvider` | `native` | `com.chua.link.support.NativeLinkSocketProvider` | utils-support-native-link | 支持 | `@Spi("native")` + `META-INF/extensions/com.chua.common.support.network.link.LinkSocketProvider`；`NativeServices.get(LinkSocketProvider.class)` 取用，容器真机 `AVAILABLE=true` → `PORTAL_LOOPBACK_OK` |
 
 ## 4. 任务：已完成
 
@@ -41,7 +42,7 @@
 
 ## 5. 任务：进行中
 
-- 暂无
+- ~~LinkSocket 门户下沉 common（2026-12-21，证据：`com.chua.common.support.network.link` 新增门户、`LinkSocketProvider` SPI 与纯 Java 链路层对象；common `LinkFrameTest` 4/4 + `LinkSocketPortalTest` 4/4、install EXIT=0；native-link `mvn -o clean test` 9/9；容器真机 `LinkPortalProbe`：`AVAILABLE=true` → `NativeServices.get(LinkSocketProvider)` → `NativeLinkSocketProvider` → Rust JNI → `PORTAL_LOOPBACK_OK len=36` → `CLOSE_IDEMPOTENT_OK` → `LINK_PORTAL_OK`）~~
 
 ## 6. 任务：未完成
 
