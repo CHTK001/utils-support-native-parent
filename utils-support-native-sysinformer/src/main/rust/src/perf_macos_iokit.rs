@@ -561,7 +561,18 @@ pub(crate) fn physical_disks() -> Vec<DiskInfo> {
                 d.model = dict_str(cp, "Product Name");
                 d.firmware = dict_str(cp, "Product Revision Level");
                 d.serial = dict_str(cp, "Serial Number").or_else(|| dict_str(cp, "Serial"));
-                d.solid_state = dict_bool(cp, "Solid State");
+                // IOBlockStorageDevice 的 Device Characteristics："Medium Type" = "Solid State" / "Rotational"
+                // （CI 实测：VirtIO 盘为 Solid State，VEERTU SATA 盘为 Rotational，磁盘映像无此键）
+                d.solid_state = dict_str(cp, "Medium Type").and_then(|m| {
+                    let l = m.to_ascii_lowercase();
+                    if l.contains("solid") {
+                        Some(true)
+                    } else if l.contains("rotational") {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
             }
             if let Some(desc) = session.as_ref().and_then(|s| s.description(&bsd)) {
                 let dp = desc.p();
@@ -578,9 +589,6 @@ pub(crate) fn physical_disks() -> Vec<DiskInfo> {
                 }
                 if let Some(v) = dict_str(dp, "DADeviceProtocol") {
                     d.protocol = Some(v);
-                }
-                if let Some(v) = dict_bool(dp, "DASolidState") {
-                    d.solid_state = Some(v);
                 }
                 if let Some(v) = dict_u64(dp, "DAMediaBlockSize").filter(|v| *v > 0) {
                     if d.logical_sector.is_none() {
