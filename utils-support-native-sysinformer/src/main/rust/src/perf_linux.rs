@@ -598,6 +598,87 @@ fn partition_style_of(bn: &str) -> Option<String> {
     None
 }
 
+/// `NVME_IOCTL_ADMIN_CMD = _IOWR('N', 0x41, struct nvme_admin_cmd)`，struct 72 字节。
+const NVME_IOCTL_ADMIN_CMD: libc::c_ulong = 0xC048_4E41;
+
+/// NVMe Admin 命令结构（内核 `struct nvme_admin_cmd`，72 字节）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvmeAdminCmd {
+    opcode: u8,
+    flags: u8,
+    rsvd2: u16,
+    nsid: u32,
+    cdw2: u32,
+    cdw3: u32,
+    metadata: u64,
+    addr: u64,
+    metadata_len: u32,
+    data_len: u32,
+    cdw10: u32,
+    cdw11: u32,
+    cdw12: u32,
+    cdw13: u32,
+    cdw14: u32,
+    cdw15: u32,
+    timeout_ms: u32,
+    result: u32,
+}
+
+/// 向 `/dev/nvmeX` 发一条 NVMe Admin 命令，取出 `data_len` 字节的返回数据。
+/// 非 root（open 或 ioctl 失败）→ `None`，调用方保持 null，不冒充。
+fn nvme_admin_cmd(ctrl: &str, opcode: u8, nsid: u32, cdw10: u32, cdw11: u32, data_len: usize) -> Option<Vec<u8>> {
+    use std::os::unix::io::RawFd;
+    let cpath = std::ffi::CString::new(format!("/dev/{ctrl}")).ok()?;
+    let fd: RawFd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; data_len];
+    let mut cmd: NvmeAdminCmd = unsafe { std::mem::zeroed() };
+    cmd.opcode = opcode;
+    cmd.nsid = nsid;
+    cmd.addr = buf.as_mut_ptr() as u64;
+    cmd.data_len = data_len as u32;
+    cmd.cdw10 = cdw10;
+    cmd.cdw11 = cdw11;
+    cmd.timeout_ms = 5000;
+    let rc = unsafe { libc::ioctl(fd, NVME_IOCTL_ADMIN_CMD, &mut cmd as *mut NvmeAdminCmd) };
+    unsafe {
+        libc::close(fd);
+    }
+    if rc != 0 {
+        return None;
+    }
+    Some(buf)
+}
+
+/// `nvme0n1` → 控制器设备 `nvme0`（SMART/Identify 是控制器级命令）。
+fn nvme_ctrl_of(bn: &str) -> Option<String> {
+    let rest = bn.strip_prefix("nvme")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(format!("nvme{digits}"))
+    }
+}
+
+/// 原生读取 NVMe SMART/Health（LID 0x02，512B）与 Identify Controller（CNS 0x01，4KB）。
+/// Get Log Page 的 cdw10 = (NUMDL<<16)|LID，512B=128 dwords → NUMD=127；nsid 用 0xFFFFFFFF 取控制器级。
+/// 解析与 Windows 共用 `crate::perf::apply_nvme_*`。需 root/CAP_SYS_ADMIN，否则保持 null。
+fn apply_nvme_smart_linux(d: &mut Disk, bn: &str) {
+    let Some(ctrl) = nvme_ctrl_of(bn) else {
+        return;
+    };
+    if let Some(log) = nvme_admin_cmd(&ctrl, 0x02, 0xFFFF_FFFF, (127 << 16) | 0x02, 0, 512) {
+        apply_nvme_health_log(d, &log);
+    }
+    if let Some(id) = nvme_admin_cmd(&ctrl, 0x06, 0, 0x01, 0, 4096) {
+        apply_nvme_identify_cctemp(d, &id);
+    }
+}
+
 /// 汇总磁盘字段。
 fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
     // 挂载点：设备名 → 挂载点列表
@@ -707,6 +788,10 @@ fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
             }
             d.read_total_bytes = Some((sb[1] * 512) as i64);
             d.write_total_bytes = Some((sb[3] * 512) as i64);
+        }
+        // NVMe SMART/Health / Identify 原生直读（需 root；非 root 静默跳过），再让 smartctl 覆盖增强
+        if d.bus_type.as_deref() == Some("NVMe") {
+            apply_nvme_smart_linux(&mut d, &bn);
         }
         // SMART（smartctl 存在时）
         if has_smartctl {

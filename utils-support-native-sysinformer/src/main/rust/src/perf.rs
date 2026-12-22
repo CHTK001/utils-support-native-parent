@@ -472,3 +472,95 @@ pub(crate) fn apply_smart_json(d: &mut Disk, root: &serde_json::Value) {
         }
     }
 }
+
+/* ==================== NVMe SMART/Health 日志解析（跨平台共享） ==================== */
+//
+// Windows 经 `IOCTL_STORAGE_QUERY_PROPERTY`、Linux 经 `NVME_IOCTL_ADMIN_CMD` 各自取到
+// NVMe SMART/Health Information Log（512B）与 Identify Controller（4KB）后，统一调用本模块解析。
+// 字节布局见 NVMe Base Spec “SMART / Health Information Log” 与 “Identify Controller Data Structure”。
+// 口径与其它字段一致：取不到即 `None`，不填 0 冒充。
+
+fn nvme_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn nvme_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// NVMe 128 位小端计数 → i64（超出饱和）。
+fn nvme_u128_i64(b: &[u8], off: usize) -> Option<i64> {
+    let arr: [u8; 16] = b.get(off..off + 16)?.try_into().ok()?;
+    let v = u128::from_le_bytes(arr);
+    Some(if v > i64::MAX as u128 { i64::MAX } else { v as i64 })
+}
+
+/// NVMe 温度（开尔文）→ 摄氏度；0 表示未上报。
+fn nvme_kelvin_to_c(k: u16) -> Option<f64> {
+    if k == 0 {
+        return None;
+    }
+    let c = k as f64 - 273.0;
+    if (-20.0..=150.0).contains(&c) {
+        Some(round1(c))
+    } else {
+        None
+    }
+}
+
+/// 解析 NVMe SMART/Health Information Log（LID 0x02，512 字节）填入磁盘字段。
+pub(crate) fn apply_nvme_health_log(d: &mut Disk, log: &[u8]) {
+    if log.len() < 232 {
+        return;
+    }
+    if let Some(t) = nvme_kelvin_to_c(nvme_u16(log, 1)) {
+        d.temperature_c = Some(t);
+    }
+    d.spare_percent = Some(log[3] as f64);
+    d.spare_threshold_percent = Some(log[4] as f64);
+    d.wear_percent = Some(log[5] as f64);
+    d.data_units_read = nvme_u128_i64(log, 32);
+    d.data_units_written = nvme_u128_i64(log, 48);
+    d.host_read_commands = nvme_u128_i64(log, 64);
+    d.host_write_commands = nvme_u128_i64(log, 80);
+    d.controller_busy_minutes = nvme_u128_i64(log, 96);
+    d.power_cycles = nvme_u128_i64(log, 112);
+    d.power_on_hours = nvme_u128_i64(log, 128);
+    d.unsafe_shutdowns = nvme_u128_i64(log, 144);
+    d.media_errors = nvme_u128_i64(log, 160);
+    d.error_log_entries = nvme_u128_i64(log, 176);
+    d.warning_temp_time_min = Some(nvme_u32(log, 192) as i64);
+    d.critical_temp_time_min = Some(nvme_u32(log, 196) as i64);
+    // 温度传感器 1..8（开尔文）：分别填 sensor1C/sensor2C，最高有效传感器并入 temperatureMaxC
+    let mut hottest: Option<f64> = None;
+    for i in 0..8 {
+        if let Some(c) = nvme_kelvin_to_c(nvme_u16(log, 200 + i * 2)) {
+            if i == 0 {
+                d.sensor1_c = Some(c);
+            } else if i == 1 {
+                d.sensor2_c = Some(c);
+            }
+            hottest = Some(hottest.map_or(c, |h| h.max(c)));
+        }
+    }
+    if let Some(h) = hottest {
+        d.temperature_max_c = Some(d.temperature_max_c.map_or(h, |t| t.max(h)));
+    }
+    d.thermal_mgmt_t1_transitions = Some(nvme_u32(log, 216) as i64);
+    d.thermal_mgmt_t2_transitions = Some(nvme_u32(log, 220) as i64);
+    d.thermal_mgmt_t1_time_min = Some(nvme_u32(log, 224) as i64);
+    d.thermal_mgmt_t2_time_min = Some(nvme_u32(log, 228) as i64);
+    // Critical Warning（偏移 0 位图）非 0 → 健康状态降级为 Warning
+    if log[0] != 0 {
+        d.health = Some("Warning".to_string());
+    }
+}
+
+/// 从 NVMe Identify Controller（4KB）解析 Critical Composite Temperature（偏移 268，开尔文）。
+pub(crate) fn apply_nvme_identify_cctemp(d: &mut Disk, id: &[u8]) {
+    if id.len() >= 270 {
+        if let Some(c) = nvme_kelvin_to_c(nvme_u16(id, 268)) {
+            d.critical_temperature_c = Some(c);
+        }
+    }
+}

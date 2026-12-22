@@ -702,94 +702,15 @@ fn nvme_protocol_query(index: u32, data_type: u32, request_value: u32, data_len:
     Some(out[start..end].to_vec())
 }
 
-fn nvme_le16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-
-fn nvme_le32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-/// NVMe 128 位小端计数 → i64（超出饱和）。
-fn nvme_le128_i64(b: &[u8], off: usize) -> Option<i64> {
-    let arr: [u8; 16] = b.get(off..off + 16)?.try_into().ok()?;
-    let v = u128::from_le_bytes(arr);
-    Some(if v > i64::MAX as u128 { i64::MAX } else { v as i64 })
-}
-
-/// NVMe 温度（开尔文）→ 摄氏度；0 表示未上报。
-fn nvme_kelvin_to_c(k: u16) -> Option<f64> {
-    if k == 0 {
-        return None;
-    }
-    let c = k as f64 - 273.0;
-    if (-20.0..=150.0).contains(&c) {
-        Some(round1(c))
-    } else {
-        None
-    }
-}
-
 /// 用 NVMe SMART/Health 日志页（512 字节）与 Identify Controller 覆盖/补齐磁盘字段。
-///
-/// * Composite Temperature → `temperatureC`；传感器 1..8 分别填 `sensor1C`/`sensor2C`，最高有效传感器 → `temperatureMaxC`；
-/// * Percentage Used → `wearPercent`；Available Spare / Threshold → `sparePercent`/`spareThresholdPercent`；
-/// * Data Units Read/Written、Host Read/Write Commands、Controller Busy Time、Power Cycles、Power On Hours、
-///   Unsafe Shutdowns、Media Errors、Error Log Entries、Warning/Critical Composite Temperature Time、
-///   Thermal Management T1/T2 计数与时长 → 对应字段；
-/// * Critical Warning ≠ 0 → `health = "Warning"`；Identify Controller 的 CCTEMP → `criticalTemperatureC`。
+/// 解析与 Linux 共用 `crate::perf::apply_nvme_health_log` / `apply_nvme_identify_cctemp`
+/// （已在真实 NVMe 盘上验证字节布局），此处只负责取数。非 NVMe / 无权限时 `nvme_protocol_query` 返回 None，保持 WMI 口径。
 fn apply_nvme_smart(d: &mut Disk, index: u32) {
-    let Some(log) = nvme_protocol_query(index, NVME_DATA_TYPE_LOG_PAGE, NVME_LOG_SMART_HEALTH, 512) else {
-        return;
-    };
-    if log.len() < 232 {
-        return;
-    }
-    if let Some(t) = nvme_kelvin_to_c(nvme_le16(&log, 1)) {
-        d.temperature_c = Some(t);
-    }
-    d.spare_percent = Some(log[3] as f64);
-    d.spare_threshold_percent = Some(log[4] as f64);
-    d.wear_percent = Some(log[5] as f64);
-    d.data_units_read = nvme_le128_i64(&log, 32);
-    d.data_units_written = nvme_le128_i64(&log, 48);
-    d.host_read_commands = nvme_le128_i64(&log, 64);
-    d.host_write_commands = nvme_le128_i64(&log, 80);
-    d.controller_busy_minutes = nvme_le128_i64(&log, 96);
-    d.power_cycles = nvme_le128_i64(&log, 112);
-    d.power_on_hours = nvme_le128_i64(&log, 128);
-    d.unsafe_shutdowns = nvme_le128_i64(&log, 144);
-    d.media_errors = nvme_le128_i64(&log, 160);
-    d.error_log_entries = nvme_le128_i64(&log, 176);
-    d.warning_temp_time_min = Some(nvme_le32(&log, 192) as i64);
-    d.critical_temp_time_min = Some(nvme_le32(&log, 196) as i64);
-    let mut hottest: Option<f64> = None;
-    for i in 0..8 {
-        if let Some(c) = nvme_kelvin_to_c(nvme_le16(&log, 200 + i * 2)) {
-            if i == 0 {
-                d.sensor1_c = Some(c);
-            } else if i == 1 {
-                d.sensor2_c = Some(c);
-            }
-            hottest = Some(hottest.map_or(c, |h: f64| h.max(c)));
-        }
-    }
-    if let Some(h) = hottest {
-        d.temperature_max_c = Some(d.temperature_max_c.map_or(h, |t| t.max(h)));
-    }
-    d.thermal_mgmt_t1_transitions = Some(nvme_le32(&log, 216) as i64);
-    d.thermal_mgmt_t2_transitions = Some(nvme_le32(&log, 220) as i64);
-    d.thermal_mgmt_t1_time_min = Some(nvme_le32(&log, 224) as i64);
-    d.thermal_mgmt_t2_time_min = Some(nvme_le32(&log, 228) as i64);
-    if log[0] != 0 {
-        d.health = Some("Warning".to_string());
+    if let Some(log) = nvme_protocol_query(index, NVME_DATA_TYPE_LOG_PAGE, NVME_LOG_SMART_HEALTH, 512) {
+        apply_nvme_health_log(d, &log);
     }
     if let Some(id) = nvme_protocol_query(index, NVME_DATA_TYPE_IDENTIFY, NVME_IDENTIFY_CONTROLLER, 4096) {
-        if id.len() >= 270 {
-            if let Some(c) = nvme_kelvin_to_c(nvme_le16(&id, 268)) {
-                d.critical_temperature_c = Some(c);
-            }
-        }
+        apply_nvme_identify_cctemp(d, &id);
     }
 }
 
