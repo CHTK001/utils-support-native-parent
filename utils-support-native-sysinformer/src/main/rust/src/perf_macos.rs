@@ -404,13 +404,22 @@ fn fill_disks(snap: &mut PerfSnapshot) {
         mounts.sort();
         mounts.dedup();
         d.volumes = mounts;
-        // 块设备累计 IO：IOBlockStorageDriver.Statistics 两次采样求速率
+        // 块设备累计 IO：IOBlockStorageDriver.Statistics 两次采样求速率/使用率/平均响应
         if let Some(b) = io_b.get(&r.bsd) {
-            d.read_total_bytes = Some(b[0] as i64);
-            d.write_total_bytes = Some(b[1] as i64);
+            d.read_total_bytes = Some(b.read_bytes as i64);
+            d.write_total_bytes = Some(b.write_bytes as i64);
             if let Some(a) = io_a.get(&r.bsd) {
-                d.read_kbps = Some(round1((b[0] - a[0]).max(0.0) / 1024.0 / secs));
-                d.write_kbps = Some(round1((b[1] - a[1]).max(0.0) / 1024.0 / secs));
+                let db = (b.read_bytes - a.read_bytes).max(0.0);
+                let dw = (b.write_bytes - a.write_bytes).max(0.0);
+                d.read_kbps = Some(round1(db / 1024.0 / secs));
+                d.write_kbps = Some(round1(dw / 1024.0 / secs));
+                // Total Time (Read/Write) 单位为纳秒：忙时占比（截断到 100%）与每次操作平均耗时
+                let busy_ns = (b.read_ns - a.read_ns).max(0.0) + (b.write_ns - a.write_ns).max(0.0);
+                let ops = (b.read_ops - a.read_ops).max(0.0) + (b.write_ops - a.write_ops).max(0.0);
+                d.active_percent = Some(((100.0 * busy_ns / (secs * 1e9)).clamp(0.0, 100.0) * 10.0).round() / 10.0);
+                if ops > 0.0 {
+                    d.avg_response_ms = Some((busy_ns / ops / 1e6 * 100.0).round() / 100.0);
+                }
             }
         }
         // SMART（macOS 需 brew install smartmontools：/usr/local/sbin 或 /opt/homebrew/bin；PATH 中有才用）

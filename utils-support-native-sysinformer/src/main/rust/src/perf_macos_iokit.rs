@@ -444,8 +444,20 @@ pub(crate) struct DiskInfo {
     pub solid_state: Option<bool>,
 }
 
-/// 读 `IOBlockStorageDriver` 的 `Statistics` 字典：累计字节与操作数（键不存在记 0）。
-pub(crate) fn disk_io_counters() -> HashMap<String, [f64; 4]> {
+/// `IOBlockStorageDriver.Statistics` 的一次采样（累计值；键不存在记 0）。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DiskIo {
+    pub read_bytes: f64,
+    pub write_bytes: f64,
+    pub read_ops: f64,
+    pub write_ops: f64,
+    /// 读/写总耗时（纳秒，`Total Time (Read/Write)`），用于算使用率与平均响应时间。
+    pub read_ns: f64,
+    pub write_ns: f64,
+}
+
+/// 读 `IOBlockStorageDriver` 的 `Statistics` 字典：累计字节、操作数与耗时。
+pub(crate) fn disk_io_counters() -> HashMap<String, DiskIo> {
     let mut out = HashMap::new();
     for drv in matching("IOBlockStorageDriver") {
         let kids = drv.children();
@@ -470,15 +482,35 @@ pub(crate) fn disk_io_counters() -> HashMap<String, [f64; 4]> {
         let f = |k: &str| cf_f64(dict_get(st, k)).unwrap_or(0.0);
         out.insert(
             bsd,
-            [
-                f("Bytes (Read)"),
-                f("Bytes (Write)"),
-                f("Operations (Read)"),
-                f("Operations (Write)"),
-            ],
+            DiskIo {
+                read_bytes: f("Bytes (Read)"),
+                write_bytes: f("Bytes (Write)"),
+                read_ops: f("Operations (Read)"),
+                write_ops: f("Operations (Write)"),
+                read_ns: f("Total Time (Read)"),
+                write_ns: f("Total Time (Write)"),
+            },
         );
     }
     out
+}
+
+/// 磁盘映像 / DMG（`IOHDIXHDDrive`、`IODiskImageBlockStorageDevice`、`KDI*` 驱动链）不是物理盘。
+fn is_disk_image_driver(drv: &IoObj) -> bool {
+    if drv.class_name().to_ascii_lowercase().contains("diskimage") {
+        return true;
+    }
+    let mut cur = drv.parent();
+    for _ in 0..6 {
+        let Some(node) = cur.as_ref() else { break };
+        let cls = node.class_name();
+        let lc = cls.to_ascii_lowercase();
+        if lc.contains("diskimage") || lc.contains("iohdix") || cls.starts_with("KDI") {
+            return true;
+        }
+        cur = node.parent();
+    }
+    false
 }
 
 /// 向上找 `Device Characteristics` 字典（IOBlockStorageDevice 的介质特性）。
@@ -503,6 +535,9 @@ pub(crate) fn physical_disks() -> Vec<DiskInfo> {
     let session = DaSession::new();
     let mut out = Vec::new();
     for drv in matching("IOBlockStorageDriver") {
+        if is_disk_image_driver(&drv) {
+            continue;
+        }
         let kids = drv.children();
         let mut found: Option<DiskInfo> = None;
         for k in &kids {
@@ -530,6 +565,10 @@ pub(crate) fn physical_disks() -> Vec<DiskInfo> {
             }
             if let Some(desc) = session.as_ref().and_then(|s| s.description(&bsd)) {
                 let dp = desc.p();
+                // 磁盘映像（DMG）即使挂了 IOBlockStorageDriver 也不是物理盘
+                if dict_str(dp, "DADeviceModel").as_deref() == Some("Disk Image") {
+                    break;
+                }
                 // DiskArbitration 描述优先（型号/协议与 diskutil 同源）
                 if let Some(m) = dict_str(dp, "DADeviceModel").or_else(|| dict_str(dp, "DAMediaName")) {
                     d.model = Some(m);
@@ -696,6 +735,28 @@ fn gpu_vendor_of(name: &str, raw: &str) -> Option<String> {
     }
 }
 
+/// `sysctlbyname` 字符串值（GPU 型号兜底用）。
+fn sysctl_string(key: &str) -> Option<String> {
+    let c = CString::new(key).ok()?;
+    unsafe {
+        let mut len: libc::size_t = 0;
+        if libc::sysctlbyname(c.as_ptr(), ptr::null_mut(), &mut len, ptr::null_mut(), 0) != 0 || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        if libc::sysctlbyname(c.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
 /// 枚举 `IOAccelerator`：`PerformanceStatistics` 给出占用率/显存/温度，型号取节点属性或父节点。
 pub(crate) fn gpus() -> Vec<GpuInfo> {
     let mut out = Vec::new();
@@ -706,8 +767,13 @@ pub(crate) fn gpus() -> Vec<GpuInfo> {
         let usage = dict_f64(stats, "Device Utilization %");
         let mem_used = dict_f64(stats, "In use system memory").map(|v| v as i64);
         let temp = dict_f64(stats, "Temperature(C)");
-        // 型号：IOAccelerator 自身或其 provider（IOPCIDevice / IOPlatformDevice）上的 model / name
+        // 型号：IOAccelerator 自身或其 provider（IOPCIDevice / IOPlatformDevice）上的 model
+        let cls = acc.class_name();
         let mut name = dict_str(pp, "model").or_else(|| dict_str(pp, "Model")).or_else(|| dict_str(pp, "IOGLBundleName"));
+        if name.is_none() && cls.contains("Paravirt") {
+            // 虚拟化 GPU（AppleParavirtGPU / AppleParavirtAccelerator）无 model 属性
+            name = Some("Apple Paravirtualized Graphics Device".to_string());
+        }
         let mut vendor_raw = dict_str(pp, "vendor").or_else(|| dict_str(pp, "manufacturer")).unwrap_or_default();
         let mut vram_mb = dict_u64(pp, "VRAM,totalMB").or_else(|| dict_u64(pp, "vram-total-size")).map(|v| v as i64);
         let mut driver = dict_str(pp, "CFBundleShortVersionString").or_else(|| dict_str(pp, "driver-version"));
@@ -718,10 +784,7 @@ pub(crate) fn gpus() -> Vec<GpuInfo> {
                 if let Some(np) = node.props() {
                     let npp = np.p();
                     if name.is_none() {
-                        name = dict_str(npp, "model").or_else(|| dict_str(npp, "Model")).or_else(|| {
-                            let rn = node.reg_name();
-                            if rn.is_empty() { None } else { Some(rn) }
-                        });
+                        name = dict_str(npp, "model").or_else(|| dict_str(npp, "Model"));
                     }
                     if vendor_raw.is_empty() {
                         vendor_raw = dict_str(npp, "manufacturer").or_else(|| dict_str(npp, "vendor")).unwrap_or_default();
@@ -735,6 +798,13 @@ pub(crate) fn gpus() -> Vec<GpuInfo> {
                 }
                 cur = node.parent();
             }
+        }
+        if name.is_none() && cfg!(target_arch = "aarch64") {
+            // Apple Silicon 的 GPU 即 SoC 品牌（AGXAccelerator 等未必暴露 model 属性）
+            name = sysctl_string("machdep.cpu.brand_string");
+        }
+        if name.is_none() && !cls.is_empty() {
+            name = Some(cls);
         }
         let name = name.filter(|s| !s.is_empty());
         let vendor = name.as_deref().and_then(|n| gpu_vendor_of(n, &vendor_raw));
@@ -954,6 +1024,24 @@ pub(crate) fn debug_dump() -> String {
         if let Some(p) = d.props() {
             let st = dict_get(p.p(), "Statistics");
             out.push_str(&format!("  Statistics = {}\n", dump_val(st, 2)));
+        }
+        // 设备/驱动祖先：打印类名、Device Characteristics 字典与含 Solid/Medium/Protocol 的键
+        let mut cur = d.parent();
+        for depth in 0..5 {
+            let Some(node) = cur.as_ref() else { break };
+            out.push_str(&format!("  ancestor[{depth}] class={} regName={}\n", node.class_name(), node.reg_name()));
+            if let Some(ap) = node.props() {
+                for (k, v) in dict_entries(ap.p()) {
+                    let key = cf_string_of(k).unwrap_or_default();
+                    let lk = key.to_ascii_lowercase();
+                    if lk == "device characteristics" {
+                        out.push_str(&format!("      {key} = {}\n", dump_val(v, 3)));
+                    } else if lk.contains("solid") || lk.contains("medium") || lk.contains("protocol") || lk.contains("rotational") {
+                        out.push_str(&format!("      {key} = {}\n", dump_val(v, 2)));
+                    }
+                }
+            }
+            cur = node.parent();
         }
     }
     out.push_str("\n=== iokit debug: DA description ===\n");
