@@ -48,19 +48,19 @@
 
 - ~~功能矩阵与 SPI 矩阵扫描填充~~（2026-12-14，证据：源码扫描 SPI 索引/@Spi/端点/依赖，汇总 temp/module-fill-report.txt；gen-module-docs -Verify）
 - ~~补 GraalVM Native 双形态 Maven 契约（native profile）~~（2026-12-16，证据：根 POM 增自足 `native` profile（默认 `chua.native.skip=true`、`native-maven-plugin` 1.1.1、两处 skip 绑定、`-H:+ReportExceptionStackTraces`）；`mvn -o validate -Pnative` BUILD SUCCESS）
-- ~~链路层通用对象与 socket 风格底层（utils-support-native-link）~~（2026-12-21，证据：`mvn -o test -Dmaven.test.skip=false -DskipTests=false` Tests run 8 / Failures 0 / Errors 0 / Skipped 0；`cargo build --release --offline`（Windows stub）EXIT=0；`cargo check --target x86_64-unknown-linux-gnu --offline` EXIT=0；容器内 Linux `cargo build --release` 产出 `librust_link.so` 291280B 入库，仓库内 `native/linux-x86_64/librust_link.so`；容器 root/CAP_NET_RAW 回环探针 `LIVE_LINK_OK` / `PROBE_EXIT=0`（自定义 EtherType、802.1Q VLAN=100 还原、超时、混杂模式、关闭拒绝）；BOM=0 / UTF-8 通过 / U+FFFD=0）
+- ~~链路层通用对象、AR P 预过滤与五平台生产产物~~（2026-12-22，证据：五平台 GitHub Actions run `50962390072`、回填 run `50966836356`，Mac ARM64 邻居表真机冒烟待本轮生产 CI；历史 Java 门户 8/8、Linux root/CAP_NET_RAW 回环 `LIVE_LINK_OK`；旧 `utils-support-native-arp` 删除，根 POM 仅登记 Link 模块）
 
 ## 5. 任务：进行中
 
-- 暂无
+- 五平台生产产物与 macOS 真机邻居表验证（2026-12-22）：基于当前主线合入回填产物、删除重复 ARP 模块、触发 Mac ARM64 runtime smoke；下一步以主线 GitHub Actions 结果关单。
 
 ## 6. 任务：未完成
 
-- 暂无
+- 本次主线生产提交后的 `native-link.yml` run 必须五个平台与 macOS neighbor smoke 全部成功；若失败，修复后重跑再关闭 §5。
 
 ## 7. 上下文说明（大任务后必更新）
 
 - 关键类/入口：未识别到显式入口类（见 §2 扫描范围）
 - 当前有效口径：SPI 口径：ServiceProvider + META-INF/extensions 索引 + @Spi，名称规范化大写（全局 §SPI 口径）；直接依赖 0 个内部模块
 - 易踩坑：本仓库为 native 二进制资产仓库，无 Spring Boot 宿主；`native` profile 默认跳过，只有模块声明 `chua.native.mainClass` 且把 `chua.native.skip` 置 `false` 时才会真正调用 native-image。
-- 最近一次大任务结论：2026-12-16 补 GraalVM 双形态 Maven 契约（native profile），默认构建不变；2026-12-21 新增 `utils-support-native-link`（链路层对象 `LinkAddress`/`LinkVlanTag`/`LinkFrame`/`LinkDevice`/`LinkSocketOptions` + `LinkSocket`；Rust crate `rust_link` 在 Linux 上走 `AF_PACKET` 原始帧 socket，接收启用 `PACKET_AUXDATA` 还原 802.1Q/802.1ad 标签；其他平台明确 `isSupported=false` → Java 抛 IOException；JNI 句柄高 32 位 ifindex + 低 32 位 fd，无跨边界堆状态；模块 Java 测试 8/8；容器 `mvn-build` 构建 `librust_link.so` 291280B 已入库，root/CAP_NET_RAW 回环验证 `LIVE_LINK_OK`；新增 `.github/workflows/native-link.yml` 做 linux-x86_64 原生 + linux-aarch64 交叉编译、JNI 导出/架构校验与 root 回环冒烟，回填分支 `build/link-native-artifacts`）
+- 最近一次大任务结论：Link 模块承载唯一 `arp` SPI（删除 `utils-support-native-arp`），raw frame 仅 Linux；邻居表读取 Linux `/proc/net/arp`、Windows `GetIpNetTable`、macOS `sysctl(NET_RT_FLAGS)`；五平台二进制资源合入主线。CI 用 GitHub `ubuntu-22.04` + `cargo-zigbuild 0.19.8` / `ziglang 0.17.1` 交叉构建两种 macOS dylib，Mac ARM64 runner 运行默认网关邻居表 JNI 冒烟；原始帧运行冒烟仍只在 Linux root/CAP_NET_RAW。当前生产交付以主线五平台 workflow 全绿为关单条件。

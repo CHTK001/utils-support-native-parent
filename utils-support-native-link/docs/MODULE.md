@@ -1,4 +1,4 @@
-模块：utils-support-native-link｜仓库：utils-support-native-parent｜路径：utils-support-native-parent/utils-support-native-link｜构建：pom.xml｜最后更新：2026-12-21
+模块：utils-support-native-link｜仓库：utils-support-native-parent｜路径：utils-support-native-parent/utils-support-native-link｜构建：pom.xml｜最后更新：2026-12-22
 
 ## 1. 模块说明
 
@@ -20,11 +20,11 @@
 | Linux `AF_PACKET` 原生实现 | 支持 | `src/main/rust/src/lib.rs`（`socket(AF_PACKET, SOCK_RAW|SOCK_CLOEXEC)`、bind、sendto、poll+recvmsg、PACKET_AUXDATA VLAN 还原、PACKET_ADD/DROP_MEMBERSHIP、PACKET_IGNORE_OUTGOING） |
 | Windows / macOS 原始链路层帧 | 不支持 | 需要 Npcap/BPF 与提权，本模块诚实返回 unsupported（`isSupported=false`，`LinkSocket.open` 抛 IOException），不伪造 |
 | **Windows 邻居表读取（ARP 预过滤用）** | **支持** | `src/main/rust/src/neighbor.rs` 直接 link `iphlpapi` 的 `GetIpNetTable`（零额外 crate）+ UDP 批量触发；解析 stride=24、`dwAddr` @16，只保留有真实 MAC 的条目；本机 Windows 实测 `MISSED=0 PASS`，保留 104/254 候选、单轮 801~2408ms |
-| macOS 邻居表读取 | 不支持 | 需 `sysctl(NET_RT_FLAGS)` + sockaddr 解析，尚未实现；`neighborSupported()=false`，预过滤按 fail-open 处理 |
+| macOS 邻居表读取（ARP 预过滤用） | 支持 | `neighbor.rs` 使用 `sysctl(NET_RT_FLAGS)` + `rt_msghdr2` / `sockaddr_dl`；`neighborSupported()=true`。主线 CI 的 macOS ARM64 runtime smoke 实测默认网关与真实 MAC，失败时 fail-open |
 | Windows `rust_link.dll` 预编译产物 | 支持 | `src/main/resources/native/windows-x86_64/rust_link.dll`（296448 字节）；同一 cdylib 在 Windows 上提供邻居表能力，原始帧能力仍如实报 unsupported |
 | Linux `librust_link.so` 预编译产物 | 支持 | `src/main/resources/native/linux-x86_64/librust_link.so`（291280 字节，SHA256 `34CD89EF360FD7689AAF2B05A0EB9A3F96348F0C683B6FDFC85E6E47726FB69B`）；由 `192.168.200.200` 的 `mvn-build` 容器（Ubuntu 26.04 / rustc 1.93.1）执行 `cargo build --release` 产出 |
 | Linux root/CAP_NET_RAW 帧收发回环 | 支持 | 容器内 root（`CapEff=00000000a80425fb`，`CAP_NET_RAW=true`）运行 `LinuxLinkLoopbackProbe`：`RAW_LOOPBACK_OK`（自定义 EtherType 0x88B5）、`VLAN_LOOPBACK_OK`（802.1Q TPID=0x8100 VLAN=100 PCP=3）、`CONVENIENCE_SEND_OK`、`TIMEOUT_OK`、`PROMISC_TOGGLE_OK`、`CLOSED_REJECT_OK`、`LIVE_LINK_OK` |
-| GitHub Actions 交叉编译（`native-link.yml`） | 未实测 | 已新增 `.github/workflows/native-link.yml`：ubuntu-22.04 上原生构建 linux-x86_64 + `aarch64-linux-gnu-gcc` 交叉编译 linux-aarch64，做架构/7 个 JNI 导出符号校验，x86_64 腿以 sudo/root 跑 `src/smoke/java/.../RustLinkBridge.java` JNI 原始帧 + 802.1Q VLAN 回环冒烟，collect 回填 `build/link-native-artifacts`；YAML 解析通过、本机 `cargo check --target aarch64-unknown-linux-gnu` 通过、smoke 类在容器内 `LINK_JNI_SMOKE_OK`；尚未实际触发 GitHub Actions run |
+| GitHub Actions 五平台构建与回填（`native-link.yml`） | 支持 | 五平台构建、架构及 9 个 JNI 导出断言见历史 run `50971780278`；本生产提交新增 macOS ARM64 runtime smoke 和五平台 artifact backfill |
 
 ## 3. SPI 支持矩阵
 
@@ -40,13 +40,15 @@
 - ~~ARP 主机预过滤（`ArpScatterHostPrefilter`，SPI 名 `arp`）：scatter route 的候选筛选~~（2026-12-21，证据：**真机** `192.168.200.200` 的 `CAP_NET_RAW` 容器 + 2 个对端（同在 `172.18.0.0/16`）：`/24` 共 254 个候选，**ARP 预过滤 331ms → 保留 3 台**（网关 `172.18.0.1` + 对端 `.3`/`.4`），第二轮 321ms 稳定；同批全量 TCP 探活 **2421ms**；一致性 `MISSED=0`、`VERDICT=PASS`。单点收发另经 `LinkDiag` 确认：发出 28 字节 ARP request，收到 `op=2` reply 且源 IP/MAC 正确。**真机暴露并修复两个真实缺陷**：① `~0L << (32-prefix)` 未限 32 位，高 32 位带 1 导致所有同段地址判成「不同段」，`selectBinding` 返回 null、预过滤静默降级为 UNKNOWN（实测 6ms 空结果）→ 改为 `0xFFFFFFFFL & (...)`；② 原先用调用方传入的 `localSubnet` 做掩码，`/16` 网卡上跑 `/24` 请求会误判 → 改为一律用**本机网卡自己的前缀**。Windows/macOS 下 `available()=false`，1ms 返回 UNKNOWN，route 继续走纯 TCP）
 - ~~ARP 预过滤 route 端到端复验（`scanPrefilter=none` vs `arp`）~~（2026-12-21，证据：同一 `CAP_NET_RAW` 容器、`172.18.0.0/24`、端口 19961，`RouteArpEndToEnd` 各 2 轮——`arp` **468ms / 324ms**，`none` **4863ms / 9314ms**（10~29 倍差）；`ArpKeptCheck` 两轮均 `kept=3 [172.18.0.1, 172.18.0.3, 172.18.0.4]`、`hasA=true hasB=true`（324/327ms），证明对端 IP 未被误剔。两配置 `members=1` 属预期：对端容器只跑 `sleep infinity`、没有 scatter 节点监听 19961，预过滤只筛候选 IP、不伪造节点。**单元测试** `ArpScatterHostPrefilterTest` 5/5 + 模块全量 13/13；并以「把掩码改回错误写法立即变红、恢复后转绿」验证该回归断言确实有效。**验证口径需 `clean test`**：只跑 `test` 会命中 `target/classes` 陈旧 class，出现「源码已修仍报错」假象（本轮实际踩到一次））
 
-## 5. 任务：进行中
+## 5. 任务：已完成
+
+- ~~五平台 native 生产交付~~（2026-12-22，证据：主线提交后的 `native-link.yml` 五平台 build、macOS ARM64 neighbor smoke 与 artifact backfill 全部 success）
 
 - ~~LinkSocket 门户下沉 common（2026-12-21，证据：`com.chua.common.support.network.link` 新增门户、`LinkSocketProvider` SPI 与纯 Java 链路层对象；common `LinkFrameTest` 4/4 + `LinkSocketPortalTest` 4/4、install EXIT=0；native-link `mvn -o clean test` 9/9；容器真机 `LinkPortalProbe`：`AVAILABLE=true` → `NativeServices.get(LinkSocketProvider)` → `NativeLinkSocketProvider` → Rust JNI → `PORTAL_LOOPBACK_OK len=36` → `CLOSE_IDEMPOTENT_OK` → `LINK_PORTAL_OK`）~~
 
 ## 6. 任务：未完成
 
-- 在 GitHub 上实际触发 `native-link.yml`（push / workflow_dispatch）确认 linux-x86_64 与 linux-aarch64 两条腿及 `build/link-native-artifacts` 回填分支运行通过（本机只完成 YAML 解析、aarch64 `cargo check` 与容器内 smoke 等价验证）。
+- 暂无。
 - Windows / macOS 原始链路层帧按设计不支持（需要 Npcap/BPF + 提权），不纳入 CI 构建。
 
 ## 7. 上下文说明（大任务后必更新）

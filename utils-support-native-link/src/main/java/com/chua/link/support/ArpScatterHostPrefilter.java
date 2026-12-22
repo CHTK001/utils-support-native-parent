@@ -192,7 +192,7 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
                 return raw;
             }
         }
-        // 回落到邻居表（Linux /proc/net/arp、Windows GetIpNetTable）：
+        // 回落到邻居表（Linux /proc/net/arp、Windows GetIpNetTable、macOS sysctl）：
         // 先 UDP 触发一遍解析，再读表；只保留有真实 MAC 的条目。
         return resolveByNeighborTable(hosts, timeoutMs);
     }
@@ -245,7 +245,7 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
     }
 
     /**
-     * 用系统邻居表判定存在性（Windows 走 GetIpNetTable，Linux 走 /proc/net/arp）。
+     * 用系统邻居表判定存在性（Windows GetIpNetTable、Linux /proc/net/arp、macOS sysctl）。
      *
      * <p>实现会先 UDP 触发一轮 ARP 解析，再一次性读表——触发很便宜（一次 send），
      * 读表在毫秒级，远快于逐台 TCP connect 等超时。</p>

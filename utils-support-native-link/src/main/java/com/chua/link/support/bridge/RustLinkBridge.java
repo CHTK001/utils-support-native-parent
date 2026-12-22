@@ -106,8 +106,8 @@ public final class RustLinkBridge {
      * 当前平台是否支持「低成本读取邻居表」。
      *
      * <p>与 {@link #isSupported()} 不同：链路层原始帧只在 Linux 可用，
-     * 而邻居表读取在 Linux（{@code /proc/net/arp}）与 Windows（{@code GetIpNetTable}）
-     * 都可用。scatter 的 ARP 预过滤只依赖后者，因此 Windows 上也能生效。</p>
+     * 而邻居表读取在 Linux（{@code /proc/net/arp}）、Windows（{@code GetIpNetTable}）
+     * 与 macOS（{@code sysctl(NET_RT_FLAGS)}）都已实现。scatter 的 ARP 预过滤只依赖后者。</p>
      *
      * @return true 表示可用
      */

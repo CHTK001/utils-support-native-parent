@@ -3,6 +3,9 @@ package com.chua.link.support.bridge;
 import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * native-link CI 冒烟：独立的最小 JNI 桥接声明（不依赖 common-starter / Maven 仓库），
@@ -76,9 +79,58 @@ public final class RustLinkBridge {
         System.out.println("NEIGHBOR_SMOKE_OK local=" + localIpv4 + " result=" + json);
     }
 
+    /**
+     * macOS 真机冒烟：读取系统默认 IPv4 网关，触发 ARP 解析，并确认邻居表返回该网关的 MAC。
+     */
+    private static void macOSNeighborSmoke() throws Exception {
+        if (isSupported()) {
+            throw new IllegalStateException("macOS 原始帧能力应保持 unsupported");
+        }
+        if (!neighborSupported()) {
+            throw new IllegalStateException("macOS 邻居表能力未加载");
+        }
+        String gateway = defaultIpv4Gateway();
+        String trigger = "[\"" + gateway + "\"]";
+        String json = neighborProbe(trigger, 1000);
+        Pattern gatewayEntry = Pattern.compile("\\{\\\"ip\\\":\\\"" + Pattern.quote(gateway)
+                + "\\\",\\\"mac\\\":\\\"((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\\\"\\}");
+        Matcher matcher = gatewayEntry.matcher(json == null ? "" : json);
+        if (!matcher.find()) {
+            throw new IllegalStateException("macOS 邻居表没有返回默认网关及有效 MAC: gateway="
+                    + gateway + " result=" + json);
+        }
+        System.out.println("MACOS_NEIGHBOR_PROBE_OK gateway=" + gateway + " mac=" + matcher.group(1));
+    }
+
+    private static String defaultIpv4Gateway() throws Exception {
+        Process process = new ProcessBuilder("route", "-n", "get", "-inet", "default")
+                .redirectErrorStream(true)
+                .start();
+        if (!process.waitFor(15, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            throw new IllegalStateException("查询 macOS 默认路由超时");
+        }
+        String output = new String(process.getInputStream().readAllBytes(),
+                java.nio.charset.StandardCharsets.UTF_8);
+        if (process.exitValue() != 0) {
+            throw new IllegalStateException("查询 macOS 默认路由失败: " + output);
+        }
+        Matcher matcher = Pattern.compile("(?m)^\\s*gateway:\\s*([0-9.]+)\\s*$").matcher(output);
+        if (!matcher.find()) {
+            throw new IllegalStateException("默认路由没有 IPv4 gateway 字段: " + output);
+        }
+        return matcher.group(1);
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 2 && "--macos-neighbor".equals(args[0])) {
+            System.load(new File(args[1]).getAbsolutePath());
+            macOSNeighborSmoke();
+            return;
+        }
         if (args.length != 1) {
-            throw new IllegalArgumentException("usage: RustLinkBridge <path-to-librust_link.so>");
+            throw new IllegalArgumentException("usage: RustLinkBridge <path-to-native-library> "
+                    + "| --macos-neighbor <path-to-librust_link.dylib>");
         }
         System.load(new File(args[0]).getAbsolutePath());
         if (!isSupported()) {
