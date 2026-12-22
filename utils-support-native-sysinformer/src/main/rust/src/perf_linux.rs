@@ -554,65 +554,48 @@ fn infer_bus(name: &str, real: &str) -> Option<String> {
     None
 }
 
-/// lsblk `-P` 行解析：`KEY="value" KEY2="value2"`。
-fn parse_lsblk_pairs(line: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let mut rest = line.trim();
-    while let Some(eq) = rest.find('=') {
-        let key = rest[..eq].trim().to_string();
-        let after = &rest[eq + 1..];
-        if let Some(stripped) = after.strip_prefix('"') {
-            if let Some(end) = stripped.find('"') {
-                out.insert(key, stripped[..end].to_string());
-                rest = stripped[end + 1..].trim_start();
-                continue;
-            }
+/// 读块设备前 1024 字节判定分区表类型：GPT（LBA1 的 `EFI PART` 签名）或 MBR（0x55AA）。
+fn read_partition_signature(bn: &str) -> Option<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(format!("/dev/{bn}")).ok()?;
+    let mut buf = [0u8; 1024];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return None,
         }
-        break;
     }
-    out
+    if n >= 520 && &buf[512..520] == b"EFI PART" {
+        return Some("GPT".to_string());
+    }
+    if n >= 512 && buf[510] == 0x55 && buf[511] == 0xAA {
+        return Some("MBR".to_string());
+    }
+    None
 }
 
-/// lsblk 设备树：name → (pkname, mountpoint)。
-fn lsblk_tree() -> HashMap<String, (String, String)> {
-    let mut out = HashMap::new();
-    let Some(text) = cmd_output("lsblk", &["-nr", "-o", "NAME,PKNAME,MOUNTPOINT"]) else {
-        return out;
-    };
+/// 分区表类型：优先直读设备首扇区（root/有权限时），无权限时读 udev 数据库
+/// `/run/udev/data/b<major>:<minor>` 的 `E:ID_PART_TABLE_TYPE`（默认 0444 可读，`gpt`/`dos`）。
+/// 全程文件读取，不再调用 `lsblk`。
+fn partition_style_of(bn: &str) -> Option<String> {
+    if let Some(style) = read_partition_signature(bn) {
+        return Some(style);
+    }
+    let dev = read_trim(Path::new(&format!("/sys/block/{bn}/dev")))?;
+    let text = fs::read_to_string(format!("/run/udev/data/b{dev}")).ok()?;
     for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = t.splitn(3, char::is_whitespace).collect();
-        let name = parts.first().copied().unwrap_or("").to_string();
-        let mut rest = t[name.len()..].trim_start();
-        let parent;
-        if parts.len() >= 2 && !rest.is_empty() && !rest.starts_with('/') {
-            let (p, r) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim_start())).unwrap_or((rest, ""));
-            parent = p.to_string();
-            rest = r;
-        } else {
-            parent = String::new();
-        }
-        out.insert(name, (parent, rest.trim().to_string()));
-    }
-    out
-}
-
-/// 判断设备树节点是否属于指定整盘（沿 PKNAME 回溯）。
-fn descends_from(dev: &str, disk: &str, tree: &HashMap<String, (String, String)>) -> bool {
-    let mut cur = dev.to_string();
-    for _ in 0..8 {
-        if cur == disk {
-            return true;
-        }
-        match tree.get(&cur) {
-            Some((p, _)) if !p.is_empty() => cur = p.clone(),
-            _ => break,
+        if let Some(v) = line.strip_prefix("E:ID_PART_TABLE_TYPE=") {
+            let v = v.trim().to_ascii_uppercase();
+            return match v.as_str() {
+                "" => None,
+                "DOS" => Some("MBR".to_string()),
+                other => Some(other.to_string()),
+            };
         }
     }
-    false
+    None
 }
 
 /// 汇总磁盘字段。
@@ -643,19 +626,7 @@ fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
             }
         }
     }
-    // lsblk 兜底：整盘属性（-P 成对格式，MODEL 可含空格）
-    let mut ls_info: HashMap<String, HashMap<String, String>> = HashMap::new();
-    if which("lsblk") {
-        if let Some(text) = cmd_output("lsblk", &["-dn", "-P", "-o", "NAME,SERIAL,MODEL,REV,PTTYPE"]) {
-            for line in text.lines() {
-                let m = parse_lsblk_pairs(line);
-                if let Some(n) = m.get("NAME") {
-                    ls_info.insert(n.clone(), m);
-                }
-            }
-        }
-    }
-    let tree = lsblk_tree();
+    // 磁盘元数据全部走 sysfs / 设备节点直读（不再调用 lsblk）；仅 SMART 为可选外部增强
     let has_smartctl = which("smartctl");
 
     let mut disks = Vec::new();
@@ -688,22 +659,16 @@ fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
         let devdir = blk.join("device");
         d.model = read_trim(devdir.join("model")).filter(|s| !s.is_empty());
         d.serial = read_trim(devdir.join("serial")).filter(|s| !s.is_empty());
+        if d.serial.is_none() {
+            // virtio-blk / 部分驱动把序列号放在整盘目录或 wwid 下
+            d.serial = read_trim(blk.join("serial"))
+                .or_else(|| read_trim(blk.join("device/wwid")))
+                .or_else(|| read_trim(blk.join("wwid")))
+                .filter(|s| !s.is_empty());
+        }
         let fw = read_trim(devdir.join("firmware_rev")).or_else(|| read_trim(devdir.join("rev")));
         d.firmware = fw.filter(|s| !s.is_empty());
-        if let Some(info) = ls_info.get(&bn) {
-            if d.model.is_none() {
-                d.model = info.get("MODEL").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-            }
-            if d.serial.is_none() {
-                d.serial = info.get("SERIAL").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-            }
-            if d.firmware.is_none() {
-                d.firmware = info.get("REV").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-            }
-            if let Some(pt) = info.get("PTTYPE").map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()) {
-                d.partition_style = Some(pt);
-            }
-        }
+        d.partition_style = partition_style_of(&bn);
         // 卷 / 挂载点
         let mut volumes: Vec<String> = Vec::new();
         for (part, parent) in &part_parent {
@@ -722,11 +687,6 @@ fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
                 if !volumes.contains(mp) {
                     volumes.push(mp.clone());
                 }
-            }
-        }
-        for (name, (_, mp)) in &tree {
-            if mp.starts_with('/') && descends_from(name, &bn, &tree) && !volumes.contains(mp) {
-                volumes.push(mp.clone());
             }
         }
         volumes.sort();

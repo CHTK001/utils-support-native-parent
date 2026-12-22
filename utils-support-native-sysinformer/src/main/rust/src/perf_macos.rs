@@ -1,26 +1,120 @@
-//! macOS 平台 `perf.snapshot` 实现：`sysctl` / `vm_stat` / `top` / `diskutil` / `ioreg` /
-//! `system_profiler` / `pmset` 等系统自带命令 + sysinfo（CPU 每核使用率）。
+//! macOS 平台 `perf.snapshot` 实现。
 //!
-//! 受 SIP 与 AppleSMC 私有限制，部分硬件读数（CPU 温度/功耗）仅 root 下经 `powermetrics` 尝试，
-//! 取不到保持 `None`；口径与 Linux/Windows 一致，不填 0 冒充。
+//! * CPU 规格 / CPU 每核占用与内核占比 / 内存统计：直接调用 `libc::sysctlbyname` 与 Mach
+//!   `host_processor_info` / `host_statistics64`（动态库内 C API，不再 fork `sysctl`/`top`/`vm_stat`）；
+//! * 磁盘 / GPU / 电池：IOKit 文本只读走 `diskutil` / `ioreg` / `system_profiler` 等系统命令，
+//!   各部分在 [`collect`] 中用 `std::thread::scope` 并发执行，墙钟时间取最慢一段而非累加；
+//! * 受 SIP 与 AppleSMC 私有限制，部分硬件读数（CPU 温度/功耗）仅 root 下经 `powermetrics` 尝试，
+//!   取不到保持 `None`；口径与 Linux/Windows 一致，不填 0 冒充。
 
 use crate::perf::*;
+use std::ffi::CString;
 
+/// 直接调用 `sysctlbyname` 取原始字节（失败返回 `None`）。
+fn sysctl_raw(key: &str) -> Option<Vec<u8>> {
+    let c = CString::new(key).ok()?;
+    let mut len: libc::size_t = 0;
+    unsafe {
+        if libc::sysctlbyname(c.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0 || len == 0 {
+            return None;
+        }
+    }
+    let mut buf = vec![0u8; len];
+    unsafe {
+        if libc::sysctlbyname(
+            c.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+        {
+            return None;
+        }
+    }
+    buf.truncate(len);
+    Some(buf)
+}
+
+/// `sysctl -n <key>` 等价物：字符串值（去尾 NUL 与空白），空串视为 `None`。
 fn sysctl(key: &str) -> Option<String> {
-    cmd_output("/usr/sbin/sysctl", &["-n", key])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let b = sysctl_raw(key)?;
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    let s = String::from_utf8_lossy(&b[..end]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
+/// `sysctl -n <key>` 等价物：整数/布尔（4 或 8 字节小端二进制，或文本数字）。
 fn sysctl_u64(key: &str) -> Option<u64> {
-    sysctl(key).and_then(|s| s.parse().ok())
+    let b = sysctl_raw(key)?;
+    match b.len() {
+        8 => Some(u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])),
+        4 => Some(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as u64),
+        _ => sysctl(key).and_then(|s| s.parse::<u64>().ok()),
+    }
 }
 
-/// 十进制文本 → 十六进制文本（`0x` 前缀）。
-fn hex_text(s: &str) -> String {
-    match s.trim().parse::<u64>() {
-        Ok(n) => format!("0x{n:X}"),
-        Err(_) => s.trim().to_string(),
+/// Mach `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`：每逻辑核 [user, system, idle, nice] tick。
+#[allow(deprecated)]
+fn cpu_ticks() -> Option<Vec<[u32; 4]>> {
+    unsafe {
+        let host = libc::mach_host_self();
+        let mut count: libc::natural_t = 0;
+        let mut info: libc::processor_info_array_t = std::ptr::null_mut();
+        let mut info_count: libc::mach_msg_type_number_t = 0;
+        let kr = libc::host_processor_info(
+            host,
+            libc::PROCESSOR_CPU_LOAD_INFO,
+            &mut count,
+            &mut info,
+            &mut info_count,
+        );
+        if kr != 0 || info.is_null() || count == 0 {
+            return None;
+        }
+        let n = count as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = info.add(i * libc::CPU_STATE_MAX as usize);
+            out.push([
+                *base as u32,
+                *base.add(1) as u32,
+                *base.add(2) as u32,
+                *base.add(3) as u32,
+            ]);
+        }
+        let _ = libc::vm_deallocate(
+            libc::mach_task_self(),
+            info as libc::vm_address_t,
+            (info_count as usize) * std::mem::size_of::<libc::integer_t>(),
+        );
+        Some(out)
+    }
+}
+
+/// Mach `host_statistics64(HOST_VM_INFO64)`：虚拟机内存页统计（`vm_stat` 同源）。
+#[allow(deprecated)]
+fn vm_stats() -> Option<libc::vm_statistics64_data_t> {
+    unsafe {
+        let host = libc::mach_host_self();
+        let mut st: libc::vm_statistics64_data_t = std::mem::zeroed();
+        let mut count = (std::mem::size_of::<libc::vm_statistics64_data_t>()
+            / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+        let kr = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            &mut st as *mut libc::vm_statistics64_data_t as libc::host_info64_t,
+            &mut count,
+        );
+        if kr == 0 {
+            Some(st)
+        } else {
+            None
+        }
     }
 }
 
@@ -62,15 +156,13 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
             .map(|_| "Apple".to_string())
     });
     cpu.vendor = vendor;
-    if let Some(f) = sysctl("machdep.cpu.family") {
-        cpu.family = Some(hex_text(&f));
-    }
-    if let Some(m) = sysctl("machdep.cpu.model") {
-        cpu.model = Some(hex_text(&m));
-    }
-    cpu.stepping = sysctl("machdep.cpu.stepping");
+    // machdep.cpu.family / model / stepping / microcode_version 是整型 sysctl（4 字节二进制），
+    // 必须按数值读取再格式化；按字符串读会把二进制字节当文本（CI 实测 Intel runner 得到乱码）。
+    cpu.family = sysctl_u64("machdep.cpu.family").map(|v| format!("0x{v:X}"));
+    cpu.model = sysctl_u64("machdep.cpu.model").map(|v| format!("0x{v:X}"));
+    cpu.stepping = sysctl_u64("machdep.cpu.stepping").map(|v| v.to_string());
     // 微码：Intel Mac 的 sysctl 可能不暴露该键，取不到保持 None
-    cpu.microcode = sysctl("machdep.cpu.microcode_version").map(|v| hex_text(&v));
+    cpu.microcode = sysctl_u64("machdep.cpu.microcode_version").map(|v| format!("0x{v:X}"));
     cpu.sockets = Some(sysctl_u64("hw.packages").unwrap_or(1) as i64);
     cpu.physical_cores = sysctl_u64("hw.physicalcpu").map(|v| v as i64);
     cpu.logical_cores = sysctl_u64("hw.logicalcpu").map(|v| v as i64);
@@ -86,8 +178,8 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
     }
     cpu.l2_kb = sysctl_u64("hw.l2cachesize").filter(|v| *v > 0).map(|v| (v / 1024) as i64);
     cpu.l3_kb = sysctl_u64("hw.l3cachesize").filter(|v| *v > 0).map(|v| (v / 1024) as i64);
-    cpu.virtualization = sysctl("kern.hv_support").map(|v| v == "1");
-    // 指令集特性（Intel: machdep.cpu.features / leaf7_features；Apple Silicon 可能缺省）
+    cpu.virtualization = sysctl_u64("kern.hv_support").map(|v| v != 0);
+    // 指令集特性（Intel: machdep.cpu.features / leaf7_features；Apple Silicon 无这两个 x86 键）
     let mut sets: Vec<String> = Vec::new();
     for key in ["machdep.cpu.features", "machdep.cpu.leaf7_features"] {
         if let Some(v) = sysctl(key) {
@@ -99,30 +191,92 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
             }
         }
     }
+    // Apple Silicon：用 hw.optional.* 布尔键补齐特性/指令集（键不存在时自动跳过）
+    for (key, name) in [
+        ("hw.optional.floatingpoint", "floatingpoint"),
+        ("hw.optional.neon", "neon"),
+        ("hw.optional.neon_hpfp", "neon_hpfp"),
+        ("hw.optional.neon_fp16", "neon_fp16"),
+        ("hw.optional.arm64", "arm64"),
+        ("hw.optional.armv8_crc32", "crc32"),
+        ("hw.optional.armv8_crypto", "crypto"),
+        ("hw.optional.armv8_gpi", "gpi"),
+        ("hw.optional.armv8_1_atomics", "atomics"),
+        ("hw.optional.armv8_2_fhm", "fhm"),
+        ("hw.optional.armv8_2_sha512", "sha512"),
+        ("hw.optional.armv8_2_sha3", "sha3"),
+        ("hw.optional.armv8_2_crc32", "crc32_armv82"),
+        ("hw.optional.armv8_2_dotprod", "dotprod"),
+        ("hw.optional.armv8_2_fp16", "fp16"),
+        ("hw.optional.arm.FEAT_AES", "feat_aes"),
+        ("hw.optional.arm.FEAT_SHA1", "feat_sha1"),
+        ("hw.optional.arm.FEAT_SHA256", "feat_sha256"),
+        ("hw.optional.arm.FEAT_SHA512", "feat_sha512"),
+        ("hw.optional.arm.FEAT_SHA3", "feat_sha3"),
+        ("hw.optional.arm.FEAT_CRC32", "feat_crc32"),
+        ("hw.optional.arm.FEAT_PMULL", "feat_pmull"),
+        ("hw.optional.arm.FEAT_LSE", "feat_lse"),
+        ("hw.optional.arm.FEAT_DotProd", "feat_dotprod"),
+        ("hw.optional.arm.FEAT_FHM", "feat_fhm"),
+        ("hw.optional.arm.FEAT_FP16", "feat_fp16"),
+        ("hw.optional.arm.FEAT_DPB", "feat_dpb"),
+        ("hw.optional.arm.FEAT_LRCPC", "feat_lrcpc"),
+        ("hw.optional.arm.FEAT_FlagM", "feat_flagm"),
+        ("hw.optional.arm.FEAT_MTE", "feat_mte"),
+        ("hw.optional.arm.FEAT_JSCVT", "feat_jscvt"),
+        ("hw.optional.arm.FEAT_FRINTTS", "feat_frintts"),
+        ("hw.optional.arm.FEAT_SB", "feat_sb"),
+    ] {
+        if sysctl_u64(key).map(|v| v != 0).unwrap_or(false) && !sets.iter().any(|x| x == name) {
+            sets.push(name.to_string());
+        }
+    }
     cpu.instruction_sets = sets;
 
-    // 使用率 / 每核使用率：sysinfo（macOS 走 host_processor_info，与系统监视器一致）
-    let (cores, summary) = crate::common::cpu_all();
-    for c in &cores {
-        cpu.core_usage.push(round1(c.usage.clamp(0.0, 100.0) as f64));
+    // 每核使用率 / 内核占比：Mach host_processor_info 两次采样（不 fork top / sysctl）
+    if let Some(first) = cpu_ticks() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Some(second) = cpu_ticks() {
+            let mut sum_total = 0u64;
+            let mut sum_sys = 0u64;
+            for (a, b) in first.iter().zip(second.iter()) {
+                let d: Vec<u64> = (0..4).map(|i| b[i].saturating_sub(a[i]) as u64).collect();
+                let total: u64 = d.iter().sum();
+                if total == 0 {
+                    cpu.core_usage.push(0.0);
+                    cpu.core_kernel.push(0.0);
+                    continue;
+                }
+                let idle = d[libc::CPU_STATE_IDLE as usize];
+                let sys = d[libc::CPU_STATE_SYSTEM as usize];
+                sum_total += total;
+                sum_sys += sys;
+                cpu.core_usage
+                    .push(round1((100.0 * (total - idle) as f64 / total as f64).clamp(0.0, 100.0)));
+                cpu.core_kernel.push(round1((100.0 * sys as f64 / total as f64).clamp(0.0, 100.0)));
+            }
+            if sum_total > 0 {
+                cpu.kernel_percent = Some(round1(100.0 * sum_sys as f64 / sum_total as f64));
+            }
+        }
     }
-    if cpu.logical_cores.is_none() && !cores.is_empty() {
-        cpu.logical_cores = Some(cores.len() as i64);
+    if cpu.logical_cores.is_none() && !cpu.core_usage.is_empty() {
+        cpu.logical_cores = Some(cpu.core_usage.len() as i64);
     }
     if cpu.physical_cores.is_none() {
         cpu.physical_cores = cpu.logical_cores;
     }
-    // 内核态占比：top 第二采样段的 "CPU usage: x% user, y% sys, z% idle"
-    if let Some(text) = cmd_output("/usr/bin/top", &["-l", "2", "-n", "0", "-s", "1"]) {
-        let line = text.lines().filter(|l| l.contains("CPU usage:")).last();
-        if let Some(line) = line {
-            let after = line.split("CPU usage:").nth(1).unwrap_or("");
-            for part in after.split(',') {
-                let p = part.trim();
-                if let Some(v) = p.strip_suffix("% sys") {
-                    cpu.kernel_percent = v.trim().parse::<f64>().ok().map(round1);
-                }
-            }
+    // 兜底：Mach 调用失败时退回 sysinfo
+    if cpu.core_usage.is_empty() {
+        let (cores, _summary) = crate::common::cpu_all();
+        for c in &cores {
+            cpu.core_usage.push(round1(c.usage.clamp(0.0, 100.0) as f64));
+        }
+        if cpu.logical_cores.is_none() && !cores.is_empty() {
+            cpu.logical_cores = Some(cores.len() as i64);
+        }
+        if cpu.physical_cores.is_none() {
+            cpu.physical_cores = cpu.logical_cores;
         }
     }
 
@@ -151,81 +305,49 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
             }
         }
     }
-    let _ = summary;
     snap.cpu = Some(cpu);
 }
 
 /* ==================== 内存 ==================== */
 
-/// 解析 `vm_stat` 输出：返回 (页大小, 键 → 页数)。
-fn parse_vm_stat(text: &str) -> (u64, std::collections::HashMap<String, u64>) {
-    let mut page = sysctl_u64("hw.pagesize").unwrap_or(4096);
-    let mut map = std::collections::HashMap::new();
-    for line in text.lines() {
-        if line.contains("page size of") {
-            if let Some(pos) = line.find("page size of") {
-                let rest = &line[pos + "page size of".len()..];
-                let digits: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(v) = digits.parse::<u64>() {
-                    page = v;
-                }
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let num: String = v.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(n) = num.parse::<u64>() {
-                map.insert(k.trim().to_string(), n);
-            }
-        }
-    }
-    (page, map)
-}
-
 fn fill_memory(snap: &mut PerfSnapshot) {
     let total = sysctl_u64("hw.memsize");
-    let Some(vm_text) = cmd_output("/usr/bin/vm_stat", &[]) else {
+    let Some(vm) = vm_stats() else {
         if let Some(t) = total {
             let mut m = Memory::default();
             m.total_bytes = Some(t as i64);
             m.visible_bytes = Some(t as i64);
+            m.hardware_reserved_bytes = Some(0);
             snap.memory = Some(m);
         }
         return;
     };
-    let (ps, vm) = parse_vm_stat(&vm_text);
-    let pages = |k: &str| vm.get(k).copied().unwrap_or(0);
-    let b = |p: u64| (p * ps) as i64;
+    let ps = sysctl_u64("hw.pagesize").unwrap_or(4096);
+    let b = |p: u32| (p as u64 * ps) as i64;
     let mut mem = Memory::default();
     mem.total_bytes = total.map(|v| v as i64);
     mem.visible_bytes = total.map(|v| v as i64);
     mem.hardware_reserved_bytes = Some(0);
-    let free = pages("Pages free");
-    let inactive = pages("Pages inactive");
-    let speculative = pages("Pages speculative");
-    let purgeable = pages("Pages purgeable");
-    let wired = pages("Pages wired down");
-    let compressor = pages("Pages occupied by compressor");
-    let file_backed = pages("File-backed pages");
-    let anonymous = pages("Pages anonymous") + if vm.contains_key("Pages anonymous") { 0 } else { pages("Anonymous pages") };
-    let _ = anonymous;
+    // 与 vm_stat 文本同源（Pages free / inactive / speculative / purgeable / wired down /
+    // occupied by compressor / File-backed / Anonymous）
+    let free = vm.free_count;
+    let inactive = vm.inactive_count;
+    let speculative = vm.speculative_count;
+    let purgeable = vm.purgeable_count;
+    let wired = vm.wire_count;
+    let compressor = vm.compressor_page_count;
+    let file_backed = vm.external_page_count;
+    let anon = vm.internal_page_count;
     mem.free_bytes = Some(b(free));
-    mem.available_bytes = Some(b(free + inactive + speculative + purgeable));
+    mem.available_bytes = Some(b(free.saturating_add(inactive).saturating_add(speculative).saturating_add(purgeable)));
     mem.standby_bytes = Some(b(inactive));
-    mem.cache_bytes = Some(b(file_backed + purgeable));
+    mem.cache_bytes = Some(b(file_backed.saturating_add(purgeable)));
     mem.modified_bytes = Some(b(purgeable));
     mem.compressed_bytes = Some(b(compressor));
-    let anon = pages("Anonymous pages");
-    mem.committed_bytes = Some(b(anon + wired + compressor));
+    mem.committed_bytes = Some(b(anon.saturating_add(wired).saturating_add(compressor)));
     // swap：sysctl vm.swapusage → "total = 2048.00M  used = ...  free = ..."
     let mut swap_total = 0u64;
     if let Some(sw) = sysctl("vm.swapusage") {
-        for part in sw.split_whitespace() {
-            if part == "=" {
-                continue;
-            }
-            let _ = part;
-        }
         if let Some(pos) = sw.find("total = ") {
             let rest = &sw[pos + "total = ".len()..];
             let tok = rest.split_whitespace().next().unwrap_or("");
@@ -291,11 +413,41 @@ fn diskutil_list() -> Vec<RawDisk> {
                 }
             }
         }
+        // 合成 APFS 容器的卷不在 Partitions 里，而在 APFSVolumes 数组：
+        //  • 普通卷：MountPoint（如 /System/Volumes/Data）
+        //  • 系统卷：本身无 MountPoint，挂载点挂在 MountedSnapshots[].SnapshotMountPoint（如 "/"）
+        // CI darwin runner 实测（macOS 15）：只解析 Partitions 会导致物理盘 volumes 恒为空。
+        if let Some(vols) = d.get("APFSVolumes").and_then(|v| v.as_array()) {
+            for v in vols {
+                let Some(vd) = v.as_dictionary() else {
+                    continue;
+                };
+                let name = dict_str(vd, "VolumeName");
+                if let Some(mp) = dict_str(vd, "MountPoint") {
+                    mounts.push((Some(mp), name.clone()));
+                }
+                if let Some(snaps) = vd.get("MountedSnapshots").and_then(|x| x.as_array()) {
+                    for sn in snaps {
+                        if let Some(sd) = sn.as_dictionary() {
+                            if let Some(mp) = dict_str(sd, "SnapshotMountPoint") {
+                                mounts.push((Some(mp), name.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut stores = Vec::new();
         if let Some(arr) = d.get("APFSPhysicalStores").and_then(|v| v.as_array()) {
             for st in arr {
-                if let Some(sd) = st.as_dictionary() {
-                    if let Some(s) = dict_str(sd, "APFSPhysicalStore") {
+                // APFSPhysicalStores 项在不同 macOS 版本有三种形态：
+                //  • {APFSPhysicalStore = "disk0s2"}（diskutil info）
+                //  • {DeviceIdentifier = "disk0s2"}（diskutil list，macOS 15 CI 实测）
+                //  • 纯字符串 "disk0s2"
+                if let Some(s) = st.as_string() {
+                    stores.push(s.to_string());
+                } else if let Some(sd) = st.as_dictionary() {
+                    if let Some(s) = dict_str(sd, "APFSPhysicalStore").or_else(|| dict_str(sd, "DeviceIdentifier")) {
                         stores.push(s);
                     }
                 }
@@ -400,10 +552,19 @@ fn fill_disks(snap: &mut PerfSnapshot) {
             continue;
         };
         let bus_raw = dict_str(info, "BusProtocol");
+        let media_name = dict_str(info, "MediaName").unwrap_or_default();
+        let dev_model = dict_str(info, "DeviceModel").unwrap_or_default();
+        // 跳过合成 APFS 盘（AppleAPFSMedia）与磁盘映像（Disk Image / DMG）——它们不是物理盘
+        if media_name.contains("AppleAPFSMedia") || dev_model.contains("AppleAPFSMedia") {
+            continue;
+        }
+        if bus_raw.as_deref().map(|b| b.eq_ignore_ascii_case("Disk Image")).unwrap_or(false) {
+            continue;
+        }
         // 跳过 DMG / 虚拟盘
         if bus_raw.as_deref().map(|b| b.eq_ignore_ascii_case("Virtual")).unwrap_or(false)
-            && dict_str(info, "MediaName").is_none()
-            && dict_str(info, "DeviceModel").is_none()
+            && media_name.is_empty()
+            && dev_model.is_empty()
         {
             continue;
         }
@@ -700,15 +861,53 @@ fn fill_batteries(snap: &mut PerfSnapshot) {
 }
 
 /// 采集一次 macOS 性能扩展快照。
+///
+/// 六个分区并发执行：CPU/内存走 Mach/sysctl 直读（~200ms 采样），磁盘/GPU/电池/网卡的
+/// 系统命令与 sysinfo 采样（各含 450ms 窗口）互相重叠，总耗时约等于最慢一段而非相加。
 pub(crate) fn collect() -> Result<PerfSnapshot, String> {
+    let (cpu, memory, disks, gpus, batteries, nets) = std::thread::scope(|s| {
+        let t_cpu = s.spawn(|| {
+            let mut x = PerfSnapshot::default();
+            fill_cpu(&mut x);
+            x.cpu
+        });
+        let t_mem = s.spawn(|| {
+            let mut x = PerfSnapshot::default();
+            fill_memory(&mut x);
+            x.memory
+        });
+        let t_disk = s.spawn(|| {
+            let mut x = PerfSnapshot::default();
+            fill_disks(&mut x);
+            x.disks
+        });
+        let t_gpu = s.spawn(|| {
+            let mut x = PerfSnapshot::default();
+            fill_gpus(&mut x);
+            x.gpus
+        });
+        let t_bat = s.spawn(|| {
+            let mut x = PerfSnapshot::default();
+            fill_batteries(&mut x);
+            x.batteries
+        });
+        let t_net = s.spawn(|| nets_rates(450));
+        (
+            t_cpu.join().unwrap_or(None),
+            t_mem.join().unwrap_or(None),
+            t_disk.join().unwrap_or_default(),
+            t_gpu.join().unwrap_or_default(),
+            t_bat.join().unwrap_or_default(),
+            t_net.join().unwrap_or_default(),
+        )
+    });
     let mut snap = PerfSnapshot::default();
     snap.source = Some("local-macos".to_string());
-    fill_cpu(&mut snap);
-    fill_memory(&mut snap);
-    fill_disks(&mut snap);
-    fill_gpus(&mut snap);
-    fill_batteries(&mut snap);
-    // 网卡吞吐：sysinfo Networks 两次刷新
-    snap.nets = nets_rates(450);
+    snap.cpu = cpu;
+    snap.memory = memory;
+    snap.disks = disks;
+    snap.gpus = gpus;
+    snap.batteries = batteries;
+    snap.nets = nets;
     Ok(snap)
 }

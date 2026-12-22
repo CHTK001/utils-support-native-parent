@@ -370,6 +370,74 @@ jobs:
                   print("ASSERT FAIL 内核栈未被显式拒绝")
                   failures += 1
 
+          # --- 6) perf.snapshot（主机性能扩展快照，四平台同一套 JSON 契约）---
+          # 在 Windows / Linux / macOS(Intel + ARM) 四个真实 runner 上运行各自的
+          # perf_windows.rs / perf_linux.rs / perf_macos.rs 实现并打印关键读数，
+          # 避免「只编译过、从未真机执行」的平台实现带病上线。
+          p = lib.sysinformer_call(b"perf.snapshot", b"{}")
+          if not p:
+              print("ASSERT FAIL perf.snapshot 返回空指针")
+              failures += 1
+          else:
+              raw = ctypes.cast(p, ctypes.c_char_p).value.decode("utf-8", "replace")
+              lib.sysinformer_free_string(p)
+              try:
+                  env = json.loads(raw)
+              except Exception as exc:
+                  print(f"ASSERT FAIL perf.snapshot 信封非法 ({exc})，前 200 字符: {raw[:200]!r}")
+                  failures += 1
+                  env = {}
+              if env:
+                  if env.get("ok") is not True:
+                      print(f"ASSERT FAIL perf.snapshot ok != true: {env.get('error')}")
+                      failures += 1
+                  else:
+                      d = env.get("data") or {}
+                      src = d.get("source")
+                      if src == f"local-{expect_platform}":
+                          print(f"ASSERT ok   perf.snapshot.source = {src}")
+                      else:
+                          print(f"ASSERT FAIL perf.snapshot.source = {src!r}, expected local-{expect_platform}")
+                          failures += 1
+                      cpu = d.get("cpu") or {}
+                      mem = d.get("memory") or {}
+                      disks = d.get("disks") or []
+                      gpus = d.get("gpus") or []
+                      bats = d.get("batteries") or []
+                      nets = d.get("nets") or []
+                      if cpu.get("vendor") and (cpu.get("logicalCores") or 0) >= 1:
+                          print(f"ASSERT ok   perf.cpu vendor={cpu.get('vendor')} family={cpu.get('family')} model={cpu.get('model')} stepping={cpu.get('stepping')} microcode={cpu.get('microcode')}")
+                      else:
+                          print(f"ASSERT FAIL perf.cpu 基础字段缺失: vendor={cpu.get('vendor')!r} logicalCores={cpu.get('logicalCores')!r}")
+                          failures += 1
+                      for key in ("instructionSets", "coreUsage"):
+                          if not cpu.get(key):
+                              print(f"ASSERT FAIL perf.cpu.{key} 为空")
+                              failures += 1
+                      print(f"       perf.cpu sockets={cpu.get('sockets')} cores={cpu.get('physicalCores')}/{cpu.get('logicalCores')} baseMhz={cpu.get('baseMhz')} curMhz={cpu.get('currentMhz')} l1/l2/l3={cpu.get('l1Kb')}/{cpu.get('l2Kb')}/{cpu.get('l3Kb')} kernel={cpu.get('kernelPercent')} temp={cpu.get('temperatureC')}/{cpu.get('temperatureLimitC')} volt={cpu.get('coreVoltageV')} power={cpu.get('powerW')} instr={len(cpu.get('instructionSets') or [])} coreTemps={len(cpu.get('coreTempsC') or [])}")
+                      if (mem.get("totalBytes") or 0) > 0 and (mem.get("availableBytes") or 0) > 0:
+                          print(f"ASSERT ok   perf.memory total={mem.get('totalBytes')} avail={mem.get('availableBytes')} reserved={mem.get('hardwareReservedBytes')} cache={mem.get('cacheBytes')} compressed={mem.get('compressedBytes')}")
+                      else:
+                          print(f"ASSERT FAIL perf.memory total/available 无效: total={mem.get('totalBytes')!r} avail={mem.get('availableBytes')!r}")
+                          failures += 1
+                      if len(disks) >= 1:
+                          print(f"ASSERT ok   perf.disks n={len(disks)}")
+                          for dk in disks[:4]:
+                              print(f"       disk device={dk.get('device')} model={dk.get('model')} bus={dk.get('busType')} media={dk.get('mediaType')} pt={dk.get('partitionStyle')} health={dk.get('health')} vols={len(dk.get('volumes') or [])} size={dk.get('sizeBytes')} sectors={dk.get('logicalSectorBytes')}/{dk.get('physicalSectorBytes')} temp={dk.get('temperatureC')} tmax={dk.get('temperatureMaxC')} wear={dk.get('wearPercent')} readKbps={dk.get('readKbps')} writeKbps={dk.get('writeKbps')}")
+                      else:
+                          print("ASSERT FAIL perf.disks 为空")
+                          failures += 1
+                      print(f"       perf.gpus n={len(gpus)} batteries n={len(bats)} nets n={len(nets)}")
+                      for g in gpus[:2]:
+                          print(f"       gpu name={g.get('name')} vendor={g.get('vendor')} usage={g.get('usagePercent')} mem={g.get('memoryUsed')}/{g.get('memoryTotal')} temp={g.get('temperatureC')} engines={len(g.get('engines') or [])}")
+                      for b in bats[:2]:
+                          print(f"       battery name={b.get('name')} pct={b.get('percentage')} state={b.get('state')} full={b.get('fullChargeMah')} design={b.get('designMah')} cycles={b.get('cycleCount')} temp={b.get('temperatureC')}")
+                      if not nets:
+                          print("ASSERT FAIL perf.nets 为空")
+                          failures += 1
+                      else:
+                          print(f"ASSERT ok   perf.nets n={len(nets)} first={nets[0].get('name')} rx={nets[0].get('rxKbps')} tx={nets[0].get('txKbps')}")
+
           if failures:
               print(f"SYNINFORMER_SMOKE_FAILED failures={failures}")
               sys.exit(1)

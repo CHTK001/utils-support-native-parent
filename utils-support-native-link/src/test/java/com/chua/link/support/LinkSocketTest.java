@@ -1,9 +1,13 @@
 package com.chua.link.support;
 
+import com.chua.common.support.network.link.LinkSocket;
+import com.chua.common.support.network.link.LinkSocketOptions;
+import com.chua.common.support.network.link.LinkSocketProvider;
+import com.chua.common.support.spi.ServiceProvider;
+import com.chua.link.support.bridge.RustLinkBridge;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
-import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -13,72 +17,33 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * LinkSocket 门户测试：选项校验、网卡枚举与不可用/不存在网卡的失败语义。
+ * LinkSocket 门户的 native 实现测试：SPI 注册、可用性与打开/关闭失败语义。
+ *
+ * <p>只经 common 的 {@link LinkSocket} 门户与 {@link LinkSocketProvider} 契约断言，
+ * 不直接 new 实现类。</p>
  *
  * @author CH
- * @since 4.0.0.43
+ * @since 4.0.0.51
  */
 class LinkSocketTest {
 
     @Test
-    void optionsDefaultsAndValidation() {
-        LinkSocketOptions defaults = LinkSocketOptions.defaults("eth0");
-        assertEquals("eth0", defaults.deviceName());
-        assertEquals(LinkEtherType.ALL, defaults.etherType());
-        assertFalse(defaults.promiscuous());
-        assertEquals(0, defaults.readTimeoutMillis());
-
-        LinkSocketOptions built = LinkSocketOptions.builder()
-                .deviceName(" eth0 ")
-                .etherType(LinkEtherType.ARP)
-                .promiscuous(true)
-                .readTimeoutMillis(500)
-                .build();
-        assertEquals("eth0", built.deviceName());
-        assertEquals(LinkEtherType.ARP, built.etherType());
-        assertTrue(built.promiscuous());
-        assertEquals(500, built.readTimeoutMillis());
-
-        assertThrows(IllegalArgumentException.class, () -> new LinkSocketOptions(" ", 0x0800, false, 0));
-        assertThrows(IllegalArgumentException.class, () -> new LinkSocketOptions("eth0", -1, false, 0));
-        assertThrows(IllegalArgumentException.class, () -> new LinkSocketOptions("eth0", 0x0800, false, -1));
-    }
-
-    @Test
-    void devicesCanBeListedAndLookedUp() {
-        List<LinkDevice> devices = LinkDevice.list();
-        assertNotNull(devices);
-        for (LinkDevice device : devices) {
-            assertNotNull(device.name());
-            assertFalse(device.name().isBlank());
-            assertTrue(device.index() >= 0);
-            if (device.macAddress() != null) {
-                assertNotNull(device.requireMacAddress());
-            }
-        }
-        assertEquals(null, LinkDevice.find("definitely-not-a-real-nic-0"));
-        if (!devices.isEmpty()) {
-            LinkDevice first = devices.get(0);
-            LinkDevice found = LinkDevice.find(first.name());
-            assertNotNull(found);
-            assertEquals(first.name(), found.name());
-            assertEquals(first.index(), found.index());
-        }
+    void nativeProviderIsRegisteredAndAvailabilityMatchesPortal() {
+        LinkSocketProvider provider = ServiceProvider.of(LinkSocketProvider.class).getExtension("native");
+        assertNotNull(provider, "SPI 索引应登记 native 实现");
+        boolean expected = RustLinkBridge.isLoaded() && RustLinkBridge.isSupported();
+        assertEquals(expected, provider.available());
+        assertEquals(expected, LinkSocket.isAvailable());
     }
 
     @Test
     void unavailableOrMissingInterfaceFailsWithReadableIOException() {
-        // 不支持平台（Windows/macOS）或无原生库时给出明确 IOException；
+        // 不支持平台（Windows/macOS）、无原生库或无权限时给出明确 IOException；
         // Linux 有原生库时不存在网卡同样在打开阶段失败。
-        boolean available = LinkSocket.isAvailable();
         IOException error = assertThrows(IOException.class,
                 () -> LinkSocket.open(LinkSocketOptions.defaults("definitely-not-a-real-nic-0")));
         assertNotNull(error.getMessage());
         assertFalse(error.getMessage().isBlank());
-        if (!available) {
-            assertTrue(error.getMessage().contains("不支持") || error.getMessage().contains("原生库")
-                    || error.getMessage().contains("网卡"), error.getMessage());
-        }
     }
 
     @Test
@@ -92,6 +57,7 @@ class LinkSocketTest {
             assertTrue(socket.isClosed());
         } catch (IOException expected) {
             assertNotNull(expected.getMessage());
+            assertFalse(expected.getMessage().isBlank());
         } catch (Throwable unexpected) {
             fail("open 只能抛出 IOException 或成功: " + unexpected);
         }
