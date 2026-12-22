@@ -373,7 +373,7 @@ public final class MailEngineStore {
             ensureTables();
             List<String> folders = new ArrayList<>();
             folders.add("INBOX");
-            List<Map<String, Object>> rows = engine.querySql("SELECT folder FROM mail_folder");
+            List<Map<String, Object>> rows = engine.querySql("SELECT user_name, folder FROM mail_folder");
             for (Map<String, Object> row : rows) {
                 if (String.valueOf(row.get("user_name")).equals(user)) {
                     String name = str(row.get("folder"));

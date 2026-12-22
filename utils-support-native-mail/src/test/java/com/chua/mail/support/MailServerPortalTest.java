@@ -47,12 +47,8 @@ class MailServerPortalTest {
 
     @BeforeAll
     static void setup() throws Exception {
-        // 多个独立账号：每个用例一个收件箱，互不干扰（内存引擎进程级共享，需按账号隔离）
-        System.setProperty("mail.server.users",
-                "[{\"name\":\"admin\",\"password\":\"admin\"},"
-                        + "{\"name\":\"boxa\",\"password\":\"pa\"},"
-                        + "{\"name\":\"boxb\",\"password\":\"pb\"},"
-                        + "{\"name\":\"boxc\",\"password\":\"pc\"}]");
+        // 与按协议拆分的门户测试共用同一份账号配置，避免 JUnit 类执行顺序影响共享单例。
+        MailWireSupport.configure();
         smtp = Server.builder().type("smtp").host("127.0.0.1").port(0).build();
         pop3 = Server.builder().type("pop3").host("127.0.0.1").port(0).build();
         imap = Server.builder().type("imap").host("127.0.0.1").port(0).build();

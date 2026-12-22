@@ -111,8 +111,8 @@ impl LineIo {
             } else {
                 out.extend_from_slice(&line);
             }
-            out.push(b'\n');
             out.push(b'\r');
+            out.push(b'\n');
             if out.len() > max {
                 return Err(true);
             }

@@ -54,6 +54,9 @@ pub fn serve(entry: &Arc<ServerEntry>, conn: TcpStream) -> Result<()> {
             None => (rest, ""),
         };
         let verb_up = verb.to_ascii_uppercase();
+        if trailing_literal_len(args_str).is_some() {
+            write_line(&mut w, "+ Ready for literal data")?;
+        }
         let args = match tokenize(&mut io, args_str) {
             Some(a) => a,
             None => {
@@ -263,8 +266,12 @@ pub fn serve(entry: &Arc<ServerEntry>, conn: TcpStream) -> Result<()> {
                         write_line(&mut w, &format!("{tag} OK UID STORE completed"))?;
                     }
                     "SEARCH" => {
-                        let seqs = do_search(entry, current_user(&user), &folder, &msgs, &sub_args[1..]);
-                        write_untagged_seqs(&mut w, &seqs)?;
+                        let seqs = do_search(entry, current_user(&user), &folder, &msgs, sub_args);
+                        let uids: Vec<usize> = seqs
+                            .iter()
+                            .filter_map(|s| msgs.get(s.saturating_sub(1)).map(|m| m.uid as usize))
+                            .collect();
+                        write_untagged_seqs(&mut w, &uids)?;
                         write_line(&mut w, &format!("{tag} OK UID SEARCH completed"))?;
                     }
                     "COPY" => {
@@ -376,6 +383,20 @@ fn normalize_f(f: impl AsRef<str>) -> String {
 }
 
 // ==================== 参数解析 ====================
+
+/// 判断命令行是否以同步字面量长度标记 `{n}` 结尾。
+fn trailing_literal_len(s: &str) -> Option<usize> {
+    let t = s.trim_end();
+    if !t.ends_with('}') {
+        return None;
+    }
+    let open = t.rfind('{')?;
+    let inner = &t[open + 1..t.len() - 1];
+    if inner.is_empty() || !inner.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    inner.parse().ok()
+}
 
 fn tokenize(io: &mut LineIo, s: &str) -> Option<Vec<Arg>> {
     let chars: Vec<char> = s.chars().collect();
