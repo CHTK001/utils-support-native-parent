@@ -19,14 +19,8 @@ pub fn serve(entry: &Arc<ServerEntry>, conn: TcpStream) -> Result<()> {
     let mut rcpt: Vec<String> = Vec::new();
 
     write_line(&mut w, &format!("220 {} {}", entry.domain, entry.greeting))?;
-    if std::env::var_os("RUST_MAIL_TRACE").is_some() {
-        eprintln!("[rust_mail][smtp] greeting sent");
-    }
     loop {
         let Some(line) = io.read_line() else {
-            if std::env::var_os("RUST_MAIL_TRACE").is_some() {
-                eprintln!("[rust_mail][smtp] read_line None (EOF)");
-            }
             break;
         };
         let line = line.trim();
@@ -35,9 +29,6 @@ pub fn serve(entry: &Arc<ServerEntry>, conn: TcpStream) -> Result<()> {
         }
         let (verb, rest) = split_verb(line);
         let verb_up = verb.to_ascii_uppercase();
-        if std::env::var_os("RUST_MAIL_TRACE").is_some() {
-            eprintln!("[rust_mail][smtp] <- {:?}", line);
-        }
         match verb_up.as_str() {
             "EHLO" | "HELO" => ehlo(&mut w, entry, &verb_up)?,
             "AUTH" => {
@@ -136,9 +127,6 @@ pub fn serve(entry: &Arc<ServerEntry>, conn: TcpStream) -> Result<()> {
             }
             _ => write_line(&mut w, "500 5.5.2 Command unrecognized")?,
         }
-    }
-    if std::env::var_os("RUST_MAIL_TRACE").is_some() {
-        eprintln!("[rust_mail][smtp] loop ended");
     }
     Ok(())
 }

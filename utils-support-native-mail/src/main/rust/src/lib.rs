@@ -291,10 +291,6 @@ fn handle_connection(entry: &Arc<ServerEntry>, conn: TcpStream) {
     let _ = conn.set_nodelay(true);
     let _ = conn.set_read_timeout(Some(entry.timeout));
     let _ = conn.set_write_timeout(Some(entry.timeout));
-    let trace = std::env::var_os("RUST_MAIL_TRACE").is_some();
-    if trace {
-        eprintln!("[rust_mail] handle_connection protocol={}", entry.protocol);
-    }
     let result = match entry.protocol {
         1 => smtp::serve(entry, conn),
         2 => pop3::serve(entry, conn),
@@ -303,9 +299,7 @@ fn handle_connection(entry: &Arc<ServerEntry>, conn: TcpStream) {
     };
     if let Err(e) = result {
         // 连接级错误：忽略（客户端断开 / 超时是常态）
-        if trace {
-            eprintln!("[rust_mail] serve error: {e}");
-        }
+        let _ = e;
     }
 }
 

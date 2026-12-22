@@ -21,23 +21,13 @@ impl LineIo {
         let mut chunk = [0u8; 8192];
         loop {
             match self.stream.read(&mut chunk) {
-                Ok(0) => {
-                    if std::env::var_os("RUST_MAIL_TRACE").is_some() {
-                        eprintln!("[rust_mail][io] read_more Ok(0) EOF");
-                    }
-                    return Some(0);
-                }
+                Ok(0) => return Some(0),
                 Ok(n) => {
                     self.buf.extend_from_slice(&chunk[..n]);
                     return Some(n);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    if std::env::var_os("RUST_MAIL_TRACE").is_some() {
-                        eprintln!("[rust_mail][io] read_more Err kind={:?} msg={}", e.kind(), e);
-                    }
-                    return None;
-                }
+                Err(_) => return None,
             }
         }
     }
