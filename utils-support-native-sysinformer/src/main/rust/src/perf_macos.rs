@@ -275,32 +275,7 @@ fn fill_cpu(snap: &mut PerfSnapshot) {
             cpu.physical_cores = cpu.logical_cores;
         }
     }
-
-    // 功耗 / 温度：仅 root 下尝试 powermetrics（AppleSMC 私有，不保证可用）
-    #[cfg(unix)]
-    unsafe {
-        if libc::geteuid() == 0 && which("powermetrics") {
-            if let Some(text) = cmd_output(
-                "/usr/bin/powermetrics",
-                &["-n", "1", "-i", "200", "--samplers", "smc,cpu_power"],
-            ) {
-                for line in text.lines() {
-                    let t = line.trim();
-                    if let Some(v) = t.strip_prefix("CPU die temperature:") {
-                        let num: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-                        if let Ok(c) = num.parse::<f64>() {
-                            cpu.temperature_c = Some(round1(c));
-                        }
-                    } else if let Some(v) = t.strip_prefix("CPU Power:") {
-                        let num: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-                        if let Ok(mw) = num.parse::<f64>() {
-                            cpu.power_w = Some(round1(mw / 1000.0));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // CPU 温度 / 功耗：无公共原生 API（AppleSMC 私有），不调用 powermetrics 等外部命令，保持 None。
     snap.cpu = Some(cpu);
 }
 
@@ -422,18 +397,10 @@ fn fill_disks(snap: &mut PerfSnapshot) {
                 if ops > 0.0 {
                     d.avg_response_ms = Some((busy_ns / ops / 1e6 * 100.0).round() / 100.0);
                 }
-            }
-        }
-        // SMART（macOS 需 brew install smartmontools：/usr/local/sbin 或 /opt/homebrew/bin；PATH 中有才用）
-        if which("smartctl") {
-            let dev = format!("/dev/{}", r.bsd);
-            if let Some(json) = cmd_output("smartctl", &["-j", "-a", &dev]) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
-                    apply_smart_json(&mut d, &v);
                 }
             }
-        }
-        disks.push(d);
+            // SMART：无公共原生接口（IOKit NVMe SMART 私有），不调用 smartctl 等外部命令，保持 None。
+            disks.push(d);
     }
     snap.disks = disks;
 }

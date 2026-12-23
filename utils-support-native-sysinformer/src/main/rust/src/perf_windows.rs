@@ -1048,40 +1048,15 @@ fn format_wmi_date(s: &str) -> Option<String> {
     }
 }
 
-/// 读 nvidia-smi 的 CSV 输出。
-fn nvidia_rows() -> Vec<Vec<String>> {
-    let query = "name,memory.total,memory.used,utilization.gpu,temperature.gpu,fan.speed,power.draw,power.limit,clocks.current.graphics,clocks.max.graphics,clocks.current.memory,clocks.max.memory,driver_version";
-    let qarg = format!("--query-gpu={query}");
-    let Some(text) = cmd_output("nvidia-smi", &[qarg.as_str(), "--format=csv,noheader,nounits"]) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.split(',').map(|s| s.trim().to_string()).collect())
-        .collect()
-}
-
-/// nvidia-smi 温度上限（部分驱动支持 `temperature.gpu.tlimit`）。
-fn nvidia_tlimits() -> Vec<Option<f64>> {
-    let Some(text) = cmd_output(
-        "nvidia-smi",
-        &["--query-gpu=temperature.gpu.tlimit", "--format=csv,noheader,nounits"],
-    ) else {
-        return Vec::new();
-    };
-    text.lines().map(|l| l.trim().parse::<f64>().ok()).collect()
-}
-
 fn fill_gpus(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
+    // GPU 全部走原生：Win32_VideoController（名称/厂商/驱动/显存）+ PDH（占用/引擎）。
+    // 不再调用 nvidia-smi 等外部命令；无原生接口的细项（温度/频率/风扇/功耗）保持 None。
     let rows = query(
         wmi,
         "SELECT Name, AdapterCompatibility, DriverVersion, DriverDate, AdapterRAM FROM Win32_VideoController",
     );
     let (usage, engines, ded, shr) = gpu_engine_usage(wmi);
-    let nv = nvidia_rows();
-    let tl = nvidia_tlimits();
     let mut out: Vec<Gpu> = Vec::new();
-    let mut nv_idx = 0usize;
     let mut first_real = true;
     for r in &rows {
         let Some(name) = v_str(r, "Name") else {
@@ -1120,64 +1095,7 @@ fn fill_gpus(snap: &mut PerfSnapshot, wmi: &wmi::WMIConnection) {
             g.shared_used = shr;
             first_real = false;
         }
-        if vendor == "NVIDIA" && nv_idx < nv.len() {
-            let f = &nv[nv_idx];
-            if f.len() >= 13 {
-                let num = |i: usize| f[i].parse::<f64>().ok().filter(|v| v.is_finite());
-                let mib = |i: usize| num(i).map(|v| (v * 1_048_576.0) as i64);
-                if let Some(v) = mib(1) {
-                    g.memory_total = Some(v);
-                }
-                if let Some(v) = mib(2) {
-                    if g.memory_used.is_none() {
-                        g.memory_used = Some(v);
-                    }
-                }
-                if let Some(v) = num(3) {
-                    if g.usage_percent.is_none() {
-                        g.usage_percent = Some(v);
-                    }
-                }
-                g.temperature_c = num(4);
-                g.max_temperature_c = tl.get(nv_idx).copied().flatten();
-                g.fan_percent = num(5);
-                g.power_w = num(6);
-                g.power_limit_w = num(7);
-                g.core_freq_mhz = num(8);
-                g.max_core_freq_mhz = num(9);
-                g.mem_freq_mhz = num(10);
-                g.max_mem_freq_mhz = num(11);
-                if !f[12].is_empty() && g.driver_version.is_none() {
-                    g.driver_version = Some(f[12].clone());
-                }
-            }
-            nv_idx += 1;
-        }
         out.push(g);
-    }
-    // 没有任何真实适配器但 nvidia-smi 有输出时，直接用 nvidia-smi 补一条
-    if out.is_empty() && !nv.is_empty() {
-        let f = &nv[0];
-        if f.len() >= 13 {
-            let mut g = Gpu::default();
-            g.name = Some(f[0].clone());
-            g.vendor = Some("NVIDIA".to_string());
-            let num = |i: usize| f[i].parse::<f64>().ok().filter(|v| v.is_finite());
-            g.memory_total = num(1).map(|v| (v * 1_048_576.0) as i64);
-            g.memory_used = num(2).map(|v| (v * 1_048_576.0) as i64);
-            g.usage_percent = num(3);
-            g.temperature_c = num(4);
-            g.max_temperature_c = tl.first().copied().flatten();
-            g.fan_percent = num(5);
-            g.power_w = num(6);
-            g.power_limit_w = num(7);
-            g.core_freq_mhz = num(8);
-            g.max_core_freq_mhz = num(9);
-            g.mem_freq_mhz = num(10);
-            g.max_mem_freq_mhz = num(11);
-            g.driver_version = if f[12].is_empty() { None } else { Some(f[12].clone()) };
-            out.push(g);
-        }
     }
     // DirectX 版本是系统级（每块 GPU 同一值）：注册表 MaxFeatureLevel，取不到留 None
     if let Some(dx) = direct_x_version() {

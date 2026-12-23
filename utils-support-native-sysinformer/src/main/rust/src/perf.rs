@@ -4,17 +4,20 @@
 //! `HostPerfService`（门户）的「本机三平台」原生采集实现：由 `perf.snapshot` 一次返回与
 //! Java `PerfSnapshotVO` 同名（camelCase）的 JSON，Java 侧直接反序列化即可。
 //!
-//! * Windows → [`crate::perf_platform`]（`perf_windows.rs`）
-//! * Linux   → `perf_linux.rs`（`/proc`、`/sys`、块设备首扇区直读，可选 `smartctl`/`nvidia-smi`）
-//! * macOS   → `perf_macos.rs`（`sysctlbyname` / Mach / IOKit / DiskArbitration / `getfsstat` 直调，
-//!   可选 `powermetrics`（仅 root）/ `smartctl`）
+//! * Windows → [`crate::perf_platform`]（`perf_windows.rs`，WMI/IOCTL/PDH/注册表/CPUID 原生直调）
+//! * Linux   → `perf_linux.rs`（`/proc`、`/sys`、块设备 ioctl 直读）
+//! * macOS   → `perf_macos.rs`（`sysctlbyname` / Mach / IOKit / DiskArbitration / `getfsstat` 直调）
+//!
+//! # 零外部进程
+//! 三平台一律**纯动态库自取，不调用任何外部命令/子进程**（不用 nvidia-smi / smartctl /
+//! powermetrics / dmidecode / lsblk 等）。无公共原生 API 的字段（GPU 温度/频率/功耗、
+//! SATA SMART、macOS CPU 温度功耗）保持 `null`，不靠外部命令补、也不填假值。
 //!
 //! # 口径
 //! 与 `LinuxPerfScript` / `win-perf-agent.ps1` 一致：**取不到即 `null`，不填 0 冒充**；
 //! 列表类字段（`coreUsage` / `volumes` / `engines`）无数据时为空数组。
 
 use serde::Serialize;
-use std::process::Command;
 
 /// 主机性能扩展快照（字段与 Java `PerfSnapshotVO` 一一对应）。
 #[derive(Debug, Clone, Default, Serialize)]
@@ -200,47 +203,6 @@ pub(crate) struct Net {
     pub tx_kbps: Option<f64>,
 }
 
-/// 取某条命令的 stdout（仅成功 exit 0 时返回）。
-///
-/// # 参数
-/// * `prog` - 可执行文件名
-/// * `args` - 参数列表
-///
-/// # 返回值
-/// 标准输出文本；命令不存在或失败返回 `None`
-pub(crate) fn cmd_output(prog: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(prog).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).to_string())
-}
-
-/// PATH 中是否存在某可执行文件。
-///
-/// # 参数
-/// * `prog` - 可执行文件名（Windows 自动补 `.exe`）
-///
-/// # 返回值
-/// 存在返回 true
-pub(crate) fn which(prog: &str) -> bool {
-    let mut names = vec![prog.to_string()];
-    if cfg!(target_os = "windows") {
-        names.push(format!("{prog}.exe"));
-    }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&paths) {
-        for n in &names {
-            if dir.join(n).is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// 采集时间戳（UTC，ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`）。
 /// 由 `std::time::UNIX_EPOCH` 起算，纯整数历法换算（Howard Hinnant civil_from_days），
 /// 不引入 chrono；上层 `NativePerfCollector` 会按本机时区覆盖，此值仅用于 native 独立调用时的自洽时间戳。
@@ -323,6 +285,8 @@ fn u64_at(v: &serde_json::Value) -> Option<i64> {
 /// 把 `smartctl -j -a` 的 JSON 合并进磁盘读数（Linux / macOS 共用）。
 ///
 /// 只填 JSON 里确实给出的字段，其余保持 `None`；NVMe 健康日志与 ATA SMART 属性表都处理。
+/// 注：perf.snapshot 已彻底去外部命令，本函数暂无调用者，保留供未来原生 SMART JSON 复用。
+#[allow(dead_code)]
 pub(crate) fn apply_smart_json(d: &mut Disk, root: &serde_json::Value) {
     if let Some(v) = root.get("model_name").and_then(|x| x.as_str()) {
         if d.model.is_none() && !v.trim().is_empty() {

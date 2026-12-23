@@ -872,9 +872,8 @@ fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
             disk_mounts.entry(w).or_default().extend(mps.iter().cloned());
         }
     }
-    // 磁盘元数据全部走 sysfs / 设备节点直读（不再调用 lsblk）；仅 SMART 为可选外部增强
-    let has_smartctl = which("smartctl");
-
+    // 磁盘元数据全部走 sysfs / 设备节点直读（不调用 lsblk / smartctl 等外部命令）；
+    // NVMe SMART 走原生 ioctl（见下），SATA/其它 SMART 无原生接口时保持 None。
     let mut disks = Vec::new();
     let mut idx = 0i64;
     for blk in list_dir("/sys/block") {
@@ -950,89 +949,13 @@ fn fill_disks(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
             d.read_total_bytes = Some((sb[1] * 512) as i64);
             d.write_total_bytes = Some((sb[3] * 512) as i64);
         }
-        // NVMe SMART/Health / Identify 原生直读（需 root；非 root 静默跳过），再让 smartctl 覆盖增强
+        // NVMe SMART/Health / Identify 原生直读（需 root；非 root 静默跳过）——纯 ioctl，无外部命令
         if d.bus_type.as_deref() == Some("NVMe") {
             apply_nvme_smart_linux(&mut d, &bn);
-        }
-        // SMART（smartctl 存在时）
-        if has_smartctl {
-            let dev = format!("/dev/{bn}");
-            if let Some(json) = cmd_output("smartctl", &["-j", "-a", &dev]) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
-                    apply_smart_json(&mut d, &v);
-                }
-            }
         }
         disks.push(d);
     }
     snap.disks = disks;
-}
-
-/// NVIDIA GPU（nvidia-smi，可选字段缺失时返回 None）。
-fn fill_nvidia_gpus() -> Vec<Gpu> {
-    let mut out = Vec::new();
-    if !which("nvidia-smi") {
-        return out;
-    }
-    let query = "name,memory.total,memory.used,utilization.gpu,temperature.gpu,fan.speed,power.draw,power.limit,clocks.current.graphics,clocks.max.graphics,clocks.current.memory,clocks.max.memory,driver_version";
-    let qarg = format!("--query-gpu={query}");
-    let Some(text) = cmd_output("nvidia-smi", &[qarg.as_str(), "--format=csv,noheader,nounits"]) else {
-        return out;
-    };
-    let mut v = parse_nvidia_csv(&text);
-    // 温度上限（部分驱动支持 temperature.gpu.tlimit）
-    if let Some(tt) = cmd_output(
-        "nvidia-smi",
-        &["--query-gpu=temperature.gpu.tlimit", "--format=csv,noheader,nounits"],
-    ) {
-        for (i, line) in tt.lines().enumerate() {
-            if let Some(g) = v.get_mut(i) {
-                if let Some(t) = parse_smi_num(line) {
-                    g.max_temperature_c = Some(t);
-                }
-            }
-        }
-    }
-    out.append(&mut v);
-    out
-}
-
-fn parse_smi_num(s: &str) -> Option<f64> {
-    let t = s.trim();
-    if t.is_empty() || t.contains("N/A") || t.contains("Not Supported") {
-        return None;
-    }
-    t.parse::<f64>().ok()
-}
-
-fn parse_nvidia_csv(text: &str) -> Vec<Gpu> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if f.len() < 13 || f[0].is_empty() {
-            continue;
-        }
-        let mib = |s: &str| parse_smi_num(s).map(|v| (v * 1_048_576.0) as i64);
-        let mut g = Gpu::default();
-        g.name = Some(f[0].to_string());
-        g.vendor = Some("NVIDIA".to_string());
-        g.memory_total = mib(f[1]);
-        g.memory_used = mib(f[2]);
-        g.usage_percent = parse_smi_num(f[3]);
-        g.temperature_c = parse_smi_num(f[4]);
-        g.fan_percent = parse_smi_num(f[5]);
-        g.power_w = parse_smi_num(f[6]);
-        g.power_limit_w = parse_smi_num(f[7]);
-        g.core_freq_mhz = parse_smi_num(f[8]);
-        g.max_core_freq_mhz = parse_smi_num(f[9]);
-        g.mem_freq_mhz = parse_smi_num(f[10]);
-        g.max_mem_freq_mhz = parse_smi_num(f[11]);
-        if !f[12].is_empty() && !f[12].contains("N/A") {
-            g.driver_version = Some(f[12].to_string());
-        }
-        out.push(g);
-    }
-    out
 }
 
 /// DRM 显卡（AMD / Intel 等 sysfs 可读的字段）。
@@ -1089,17 +1012,10 @@ fn fill_drm_gpus() -> Vec<Gpu> {
     out
 }
 
-/// 汇总 GPU：nvidia-smi 优先，其余 DRM 卡按厂商保留。
+/// 汇总 GPU：全部走原生 DRM（`/sys/class/drm`），不调用 nvidia-smi 等外部命令；
+/// 无原生接口的细项（温度/频率/功耗）保持 None。
 fn fill_gpus(snap: &mut PerfSnapshot) {
-    let nv = fill_nvidia_gpus();
-    let has_nv = !nv.is_empty();
-    let mut gpus = nv;
-    for g in fill_drm_gpus() {
-        if has_nv && g.vendor.as_deref() == Some("nvidia") {
-            continue;
-        }
-        gpus.push(g);
-    }
+    let gpus = fill_drm_gpus();
     snap.gpus = gpus;
 }
 
