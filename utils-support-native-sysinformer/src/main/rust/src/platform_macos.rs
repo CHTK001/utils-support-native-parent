@@ -272,67 +272,6 @@ fn read_cstr(buf: &[u8], off: usize, max: usize) -> Option<String> {
     }
 }
 
-/// 找到与 `open` 处 `{` 配对的 `}` 的下标。
-///
-/// # 参数
-/// * `text` - 文本
-/// * `open` - `{` 的下标
-///
-/// # 返回值
-/// 配对括号下标；不配对时返回 `None`
-fn find_matching_brace(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if open >= bytes.len() || bytes[open] != b'{' {
-        return None;
-    }
-    let mut depth = 0i32;
-    for (i, b) in bytes.iter().enumerate().skip(open) {
-        if *b == b'{' {
-            depth += 1;
-        } else if *b == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-/// 在 `ioreg` 的属性字典文本里取数值属性。
-///
-/// `ioreg` 的字典形如 `{"Bytes (Read)"=1234,"In use system memory"=5678}`，
-/// 这里容错解析，不依赖固定顺序与空白。
-///
-/// # 参数
-/// * `dict` - 花括号内部的文本（不含最外层花括号）
-/// * `key` - 属性名（不含引号）
-///
-/// # 返回值
-/// 解析出的数值
-fn dict_f64(dict: &str, key: &str) -> Option<f64> {
-    let needle = format!("\"{}\"", key);
-    let mut from = 0usize;
-    while let Some(rel) = dict[from..].find(&needle) {
-        let after_key = from + rel + needle.len();
-        let rest = &dict[after_key..];
-        let trimmed = rest.trim_start();
-        if let Some(eq_rest) = trimmed.strip_prefix('=') {
-            let value = eq_rest.trim_start();
-            let end = value
-                .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
-                .unwrap_or(value.len());
-            if end > 0 {
-                if let Ok(v) = value[..end].parse::<f64>() {
-                    return Some(v);
-                }
-            }
-        }
-        from = after_key;
-    }
-    None
-}
-
 // ============================================================================
 // 1. 命令行工具
 // ============================================================================
@@ -1419,68 +1358,6 @@ fn op_process_stack(args: &Value) -> String {
 // 4. 系统级能力
 // ============================================================================
 
-/// 解析 `ioreg` 输出里的 `"Statistics"` 或 `"PerformanceStatistics"` 字典。
-///
-/// 用"属性名 → 最近的 `+-o <节点名>`"关联归属，避免多行字典打断行解析。
-///
-/// # 参数
-/// * `text` - `ioreg` 的标准输出
-/// * `property` - 属性名（不含引号）
-/// * `wanted` - 需要读取的属性键列表
-///
-/// # 返回值
-/// `(节点名, 键值对列表)` 的结果集
-fn parse_ioreg_dicts(text: &str, property: &str, wanted: &[&str]) -> Vec<(String, Vec<(String, f64)>)> {
-    let needle = format!("\"{}\"", property);
-    let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some(rel) = text[from..].find(&needle) {
-        let pos = from + rel;
-        let node = match text[..pos].rfind("+-o ") {
-            Some(p) => {
-                let rest = &text[p + 4..];
-                rest.split_whitespace().next().unwrap_or("").to_string()
-            }
-            None => String::new(),
-        };
-        let mut values: Vec<(String, f64)> = Vec::new();
-        if let Some(open_rel) = text[pos..].find('{') {
-            let open = pos + open_rel;
-            if let Some(close) = find_matching_brace(text, open) {
-                let dict = &text[open + 1..close];
-                for key in wanted {
-                    if let Some(v) = dict_f64(dict, key) {
-                        values.push(((*key).to_string(), v));
-                    }
-                }
-            }
-        }
-        if !node.is_empty() && !values.is_empty() {
-            out.push((node, values));
-        }
-        from = pos + needle.len();
-        if from >= text.len() {
-            break;
-        }
-    }
-    out
-}
-
-/// 在键值对列表里按键名取数值。
-///
-/// # 参数
-/// * `values` - 键值对列表
-/// * `key` - 键名
-///
-/// # 返回值
-/// 命中的数值
-fn pick(values: &[(String, f64)], key: &str) -> Option<f64> {
-    values
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| *v)
-}
-
 /// 读取每块磁盘的累计 IO（IOKit `IOBlockStorageDriver/Statistics`）。
 ///
 /// `iostat` 只输出速率，没有累计字节数，因此这里走 IOKit 属性。
@@ -1488,44 +1365,23 @@ fn pick(values: &[(String, f64)], key: &str) -> Option<f64> {
 /// # 返回值
 /// 磁盘 IO 列表；无法解析时返回空列表（由调用方转成明确的不支持说明）
 fn disks_io() -> Result<Vec<DiskIo>, String> {
-    let text = run_command(
-        "/usr/sbin/ioreg",
-        &[
-            "-r",
-            "-c",
-            "IOBlockStorageDriver",
-            "-k",
-            "Statistics",
-            "-w",
-            "0",
-        ],
-    )?;
-    let wanted = [
-        "Bytes (Read)",
-        "Bytes (Write)",
-        "Operations (Read)",
-        "Operations (Write)",
-    ];
-    let parsed = parse_ioreg_dicts(&text, "Statistics", &wanted);
+    // 纯 IOKit 原生：复用 perf.snapshot 已验证的 IOBlockStorageDriver Statistics 采集器，
+    // 不调用 `ioreg` 等外部命令。
     let mut out: Vec<DiskIo> = Vec::new();
-    for (node, values) in parsed {
-        if out.iter().any(|d| d.name == node) {
-            continue;
-        }
-        let read_bytes = pick(&values, "Bytes (Read)").map(|v| v as u64);
-        let written_bytes = pick(&values, "Bytes (Write)").map(|v| v as u64);
-        if read_bytes.is_none() && written_bytes.is_none() {
+    for (name, c) in crate::perf_macos_iokit::disk_io_counters() {
+        if c.read_bytes <= 0.0 && c.write_bytes <= 0.0 {
             continue;
         }
         out.push(DiskIo {
-            name: node,
-            read_bytes: read_bytes.unwrap_or(0),
-            written_bytes: written_bytes.unwrap_or(0),
-            read_count: pick(&values, "Operations (Read)").map(|v| v as u64).unwrap_or(0),
-            write_count: pick(&values, "Operations (Write)").map(|v| v as u64).unwrap_or(0),
+            name,
+            read_bytes: c.read_bytes.max(0.0) as u64,
+            written_bytes: c.write_bytes.max(0.0) as u64,
+            read_count: c.read_ops.max(0.0) as u64,
+            write_count: c.write_ops.max(0.0) as u64,
             queue_depth: None,
         });
     }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
 
@@ -1570,32 +1426,23 @@ fn gpu_vendor(node: &str) -> String {
 /// # 返回值
 /// GPU 列表；无法解析时返回空列表
 fn gpus() -> Result<Vec<GpuInfo>, String> {
-    let text = run_command(
-        "/usr/sbin/ioreg",
-        &["-r", "-c", "IOAccelerator", "-w", "0"],
-    )?;
-    let wanted = [
-        "Device Utilization %",
-        "In use system memory",
-        "Alloc system memory",
-        "Temperature(C)",
-    ];
-    let parsed = parse_ioreg_dicts(&text, "PerformanceStatistics", &wanted);
+    // 纯 IOKit 原生：复用 perf.snapshot 已验证的 IOAccelerator 采集器（同一 IOKit 对象，原生遍历），
+    // 不调用 `ioreg` 等外部命令。无原生接口的字段（power_w）保持 None。
     let mut out: Vec<GpuInfo> = Vec::new();
-    for (node, values) in parsed {
-        if out.iter().any(|g| g.name == node) {
+    for g in crate::perf_macos_iokit::gpus() {
+        let name = g.name.clone().unwrap_or_default();
+        if name.is_empty() {
             continue;
         }
         out.push(GpuInfo {
-            vendor: gpu_vendor(&node),
-            name: node,
-            // IOKit 不直接给显存总量；不编造
-            memory_total: None,
-            memory_used: pick(&values, "In use system memory").map(|v| v as u64),
-            usage: pick(&values, "Device Utilization %").map(|v| v as f32),
-            temperature_c: pick(&values, "Temperature(C)").map(|v| v as f32),
+            vendor: g.vendor.clone().unwrap_or_else(|| gpu_vendor(&name)),
+            name,
+            memory_total: g.memory_total.and_then(|v| u64::try_from(v).ok()),
+            memory_used: g.memory_used.and_then(|v| u64::try_from(v).ok()),
+            usage: g.usage_percent.map(|v| v as f32),
+            temperature_c: g.temperature_c.map(|v| v as f32),
             power_w: None,
-            driver_version: None,
+            driver_version: g.driver_version.clone(),
         });
     }
     Ok(out)
@@ -1615,70 +1462,26 @@ fn op_gpu_list() -> String {
     }
 }
 
-/// A12 电池：解析 `pmset -g batt`。
+/// `battery.list`：电池信息，纯 IOKit（`AppleSmartBattery`）原生采集，不调用 `pmset` 等外部命令。
 ///
-/// 输出形如：
-/// ```text
-/// Now drawing from 'Battery Power'
-///  -InternalBattery-0 (id=1234567)\t87%; discharging; 3:21 remaining present: true
-/// ```
-/// 桌面 Mac（mini / iMac / Pro）该命令只输出 `Now drawing from 'AC Power'` 且无电池行。
+/// 复用 perf.snapshot 已验证的 [`crate::perf_macos_iokit::batteries`] 采集器，映射到本模块的
+/// [`BatteryInfo`]（name/percentage/state/time_to_*）。桌面 Mac（mini / iMac / Pro）无电池设备，
+/// 返回空列表（正确结果，不是失败）。
 ///
 /// # 返回值
-/// 电池列表；无电池设备时返回空列表（正确结果，不是失败）
+/// 电池列表；无电池设备时返回空列表
 fn op_battery_list() -> String {
-    let text = match run_command("pmset", &["-g", "batt"]) {
-        Ok(t) => t,
-        Err(e) => return err_json(format!("pmset -g batt 失败: {}", e)),
-    };
-    let mut out: Vec<BatteryInfo> = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        // 电池行特征：以 `-` 开头的电源名，且含 `(id=` 与 `;`
-        if !trimmed.starts_with('-') || !trimmed.contains("(id=") {
-            continue;
-        }
-        let name = trimmed
-            .split("(id=")
-            .next()
-            .map(|s| s.trim().trim_matches('-').trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "InternalBattery".to_string());
-        let parts: Vec<&str> = trimmed.split(';').map(|s| s.trim()).collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let percentage = parts[0]
-            .split_whitespace()
-            .last()
-            .and_then(|s| s.trim_end_matches('%').parse::<f32>().ok())
-            .filter(|p| *p >= 0.0 && *p <= 100.0);
-        let state = match parts[1] {
-            s if s.starts_with("charging") => "charging",
-            s if s.starts_with("discharging") => "discharging",
-            "finished" | "charged" => "full",
-            _ => "unknown",
-        };
-        // `3:21 remaining` / `1:02 remaining until charged`
-        let time_to = |keyword: &str| -> Option<u64> {
-            let idx = parts.iter().position(|p| p.contains(keyword))?;
-            let hm = parts.get(idx.checked_sub(1)?)?;
-            let mut it = hm.split(':');
-            let h: u64 = it.next()?.trim().parse().ok()?;
-            let m: u64 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
-            Some(h * 3600 + m * 60)
-        };
-        out.push(BatteryInfo {
-            name,
-            percentage,
-            state: state.to_string(),
-            time_to_empty_sec: time_to("remaining"),
-            time_to_full_sec: time_to("until charged"),
-        });
-    }
-    // 按名称排序，与 Linux / Windows 侧的 `battery.list` 顺序契约对齐：
-    // `pmset -g batt` 的输出顺序目前稳定，但那是 pmset 的实现细节而非契约，
-    // 调用方不应依赖「恰好也是按名字排」。
+    let mut out: Vec<BatteryInfo> = crate::perf_macos_iokit::batteries()
+        .into_iter()
+        .map(|b| BatteryInfo {
+            name: b.name,
+            percentage: b.percentage.map(|v| v as f32),
+            state: b.state,
+            time_to_empty_sec: b.time_to_empty_sec.and_then(|v| u64::try_from(v).ok()),
+            time_to_full_sec: b.time_to_full_sec.and_then(|v| u64::try_from(v).ok()),
+        })
+        .collect();
+    // 按名称排序，与 Linux / Windows 侧的 `battery.list` 顺序契约对齐。
     out.sort_by(|a, b| a.name.cmp(&b.name));
     ok_json(out)
 }
