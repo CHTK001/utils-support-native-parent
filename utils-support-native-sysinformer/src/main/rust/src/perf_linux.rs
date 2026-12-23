@@ -41,6 +41,53 @@ fn read_f64(p: impl AsRef<Path>) -> Option<f64> {
     read_trim(p).and_then(|s| s.parse().ok())
 }
 
+/// SMBIOS Type 4（处理器）偏移 17 = Max Power Performance（瓦）。
+/// 需 root 读 /sys/firmware/dmi/entries/4-<n>/raw；0x00 未定义、0xFE 保留、0xFF 不支持。
+/// 取首个有效多路 CPU 条目（结构长度须 >17）。
+fn dmi_type4_tdp() -> Option<u64> {
+    for i in 0..8u32 {
+        let raw = match fs::read(format!("/sys/firmware/dmi/entries/4-{i}/raw")) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        if let Some(w) = tdp_from_type4(&raw) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// 从 SMBIOS Type 4 raw 字节取 Max Power Performance（offset 17，纯函数，便于单测）。
+fn tdp_from_type4(raw: &[u8]) -> Option<u64> {
+    if raw.len() <= 17 {
+        return None;
+    }
+    let v = raw[17];
+    if v == 0x00 || v == 0xFE || v == 0xFF {
+        None
+    } else {
+        Some(v as u64)
+    }
+}
+
+/// 解析一份 cpufreq time_in_state 文本，返回 (Σ freq_kHz×time, Σ time)（纯函数，便于单测）。
+/// 每行 `<freq_kHz> <state_time...>`，无有效行返回 (0,0)。
+fn time_in_state_weighted(text: &str) -> (f64, f64) {
+    let mut wsum = 0.0f64;
+    let mut tsum = 0.0f64;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if let Some(f) = it.next().and_then(|x| x.parse::<f64>().ok()) {
+            let t: f64 = it.filter_map(|x| x.parse::<f64>().ok()).sum();
+            if t > 0.0 {
+                wsum += f * t;
+                tsum += t;
+            }
+        }
+    }
+    (wsum, tsum)
+}
+
 /// 解析 `/proc/stat` 的 CPU 时间行。
 fn parse_stat() -> Vec<[u64; 8]> {
     let mut out = Vec::new();
@@ -325,6 +372,29 @@ fn fill_cpu(snap: &mut PerfSnapshot, a: &Sample, b: &Sample, dt: f64) {
     let maxf = read_u64("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
         .map(|k| k as f64 / 1000.0);
     cpu.max_freq_mhz = maxf.map(round1);
+
+    // 平均有效频率：优先按各核 cpufreq time_in_state（各档频率×驻留时间加权）；
+    // 缺失时回落到 scaling_cur_freq 的均值。time_in_state 每行 `<freq_kHz> <time_units...>`。
+    let mut wsum = 0.0f64;
+    let mut tsum = 0.0f64;
+    for p in list_dir("/sys/devices/system/cpu") {
+        let st = p.join("cpufreq/stats/time_in_state");
+        if let Some(txt) = read_trim(&st) {
+            let (w, t) = time_in_state_weighted(&txt);
+            wsum += w;
+            tsum += t;
+        }
+    }
+    if tsum > 0.0 {
+        cpu.avg_effective_freq_mhz = Some(round1(wsum / tsum / 1000.0));
+    } else if !cur.is_empty() {
+        cpu.avg_effective_freq_mhz = Some(round1(cur.iter().sum::<u64>() as f64 / cur.len() as f64 / 1000.0));
+    }
+    // TDP：SMBIOS Type 4（处理器信息）偏移 17 = Max Power Performance（瓦）。
+    // 0x00/0xFE/0xFF 表示未提供/保留；需 root 读 /sys/firmware/dmi。取首个有效 CPU 条目。
+    if let Some(raw) = dmi_type4_tdp() {
+        cpu.tdp_w = Some(raw as f64);
+    }
 
     // CPU 使用率 / 内核占比（两次采样差分）
     if a.cpu.len() >= 2 && b.cpu.len() == a.cpu.len() {
@@ -1109,4 +1179,52 @@ pub(crate) fn collect() -> Result<PerfSnapshot, String> {
     fill_batteries(&mut snap);
     fill_nets(&mut snap, &a, &b, dt);
     Ok(snap)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{time_in_state_weighted, tdp_from_type4};
+
+    #[test]
+    fn time_in_state_weighted_basic() {
+        // 三档：1200000kHz 驻留 100，2400000kHz 驻留 300，3600000kHz 驻留 600
+        let txt = "1200000 100\n2400000 300\n3600000 600\n";
+        let (w, t) = time_in_state_weighted(txt);
+        assert_eq!(t, 1000.0);
+        // 平均 kHz = (1200000*100 + 2400000*300 + 3600000*600)/1000 = 3000000 kHz = 3000 MHz
+        assert_eq!(w / t / 1000.0, 3000.0);
+    }
+
+    #[test]
+    fn time_in_state_multi_state_columns() {
+        // 新内核每行含多个 state 时间列，需全部求和
+        let txt = "800000 10 0 5 100 0 0 0\n3000000 1 0 1 0 0 0 0\n";
+        let (w, t) = time_in_state_weighted(txt);
+        // line1 time=115, line2 time=2 -> wsum=800000*115 + 3000000*2
+        assert_eq!(t, 117.0);
+        let exp = (800000.0 * 115.0 + 3000000.0 * 2.0) / 117.0;
+        assert!((w / t - exp).abs() < 1e-6);
+    }
+
+    #[test]
+    fn time_in_state_empty_and_garbage() {
+        assert_eq!(time_in_state_weighted(""), (0.0, 0.0));
+        assert_eq!(time_in_state_weighted("garbage line here"), (0.0, 0.0));
+    }
+
+    #[test]
+    fn tdp_type4_offsets_and_sentinels() {
+        let mut raw = vec![0u8; 20];
+        raw[17] = 0x41; // 65W
+        assert_eq!(tdp_from_type4(&raw), Some(65));
+        raw[17] = 0x00; // 未定义
+        assert_eq!(tdp_from_type4(&raw), None);
+        raw[17] = 0xFE; // 保留
+        assert_eq!(tdp_from_type4(&raw), None);
+        raw[17] = 0xFF; // 不支持
+        assert_eq!(tdp_from_type4(&raw), None);
+        // 结构过短
+        assert_eq!(tdp_from_type4(&[1u8; 17]), None);
+    }
 }
