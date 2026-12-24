@@ -173,7 +173,15 @@ final class NativeLinkSocket implements LinkSocket {
             count = RustLinkBridge.receiveBatchDirect(requireHandle(), target, position, target.remaining(),
                     lengths.length, timeoutMillis == 0 ? -1 : timeoutMillis, lengths);
         } catch (UnsatisfiedLinkError olderNativeArtifact) {
-            return LinkSocket.super.receiveBatch(target, lengths, timeoutMillis);
+            int received = 0;
+            for (int index = 0; index < lengths.length; index++) {
+                int length = receive(target, index == 0 ? timeoutMillis : 1);
+                if (length <= 0) {
+                    break;
+                }
+                lengths[received++] = length;
+            }
+            return received;
         }
         if (count < 0 || count > lengths.length) {
             throw new IOException("native receiveBatch 返回帧数无效: " + count);
