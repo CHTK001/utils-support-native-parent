@@ -44,9 +44,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * （{@code image-processor} / order 100），因此调用方经门户取用的代码零改动。</p>
  *
  * <h2>原生库从哪来</h2>
- * <p>本模块<b>不内置</b> {@code image_processor} 二进制：由部署方按平台放入
- * {@code src/main/resources/native/<平台>/} 或经 {@link com.chua.common.support.utils.NativeLoader}
- * 的搜索路径提供。缺失时 {@link #available()} 返回 false，门户会自动降级到其它
+ * <p>本模块<b>自带</b>四平台 {@code image_processor} 二进制（{@code src/main/resources/native/<平台>/}，
+ * 由 CI {@code native-image-processor} 工作流构建并校验），运行时经
+ * {@link com.chua.common.support.utils.NativeLoader} 解出加载；也可经其搜索路径提供。
+ * 缺失时 {@link #available()} 返回 false，门户会自动降级到其它
  * {@code ImageProcessor} 实现（如 JDK/AWT），不会让宿主启动失败。</p>
  *
  * @author CH

@@ -15,6 +15,7 @@
 | `utils-support-native-filesearch-java8` | 文件搜索 Rust native 库的 Java 8 JNA 绑定（同一组扁平 C ABI，独立于 25 档主模块） | 1.8 | 无 |
 | `utils-support-native-filestorage` | 文件存储 Rust native 库（URL 参数解析 + 图片滤镜 + HEIC 预览转码） | 1.8 | 无 |
 | `utils-support-native-imageopt` | 图片压缩 native 库（libdeflate deflate 内核 + libimagequant 调色板量化内核，FFM） | **25** | `utils-support-image-starter` |
+| `utils-support-native-image-processor` | 图像处理 Rust native 库（resize/erode/dilate/binarize/rotate，FFM，带共享内存零拷贝协议） | **25** | 无（经 common `ImageProcessors` 门户按 SPI 取用） |
 | `utils-support-native-headless` | 无头环境 native 支持 | 1.8 | 无 |
 | `utils-support-native-libjpeg-turbo` | libjpeg-turbo TurboJPEG（SIMD JPEG 编解码，FFM） | **25** | `utils-support-image-starter` |
 | `utils-support-native-needle` | Needle 工具调用 / 结构化抽取引擎（cactus-compute，FFM） | **25** | `utils-support-deeplearning-needle-starter` |
@@ -43,6 +44,7 @@
 | filestorage | ✅ | ✅ | ✅ | ✅ | `native-matrix.yml` |
 | headless | ✅ | ✅ | ✅ | ✅ | `native-matrix.yml` |
 | imageopt | ✅ | CI 回填 | CI 回填 | CI 回填 | `native-imageopt.yml` |
+| image-processor | ✅ | ✅ | ✅ | ✅ | `native-image-processor.yml` |
 | libjpeg-turbo | ✅ | ✅ | ✅ | ✅ | `native-libjpeg-turbo.yml` |
 | metrics | — | ✅ | ✅ | ✅ | `native-matrix.yml`（Windows 腿已按设计移除：Win 指标由 `sysinformer` 提供，见 workflow `exclude`） |
 | nmap | ✅ | ✅ | ✅ | ✅ | `native-nmap.yml` |
