@@ -58,7 +58,10 @@
 
 ## 6. 任务：未完成
 
-- 各平台 native binary 资源尚未由更新后的 `native-link.yml` 重建回填；批量源码通过 cross-target check 后，仍需平台真实驱动/权限 smoke 和独立 raw-frame PPS 基准。
+- Linux x86_64 raw smoke 在 run `51582938794` 的 root/CAP_NET_RAW 步骤于 batch/PPS 前失败，公开 annotation 仅暴露 `errno=34`；GitHub job log 需要仓库 admin 权限，当前凭据无法读取，因此没有据此猜测修改 Linux 收发协议。
+- macOS BPF runtime 在 run `51582938794` 失败并公开 `errno=22`；Darwin `BIOCSETIF=0x8020426c` 编码的参数大小为 32 字节，`IfReq` 已按 16 字节名称 + 16 字节 union 修正。独立 neighbor smoke 原先把 `isSupported()==true` 判为失败，也已移除该过时断言。
+- Windows x86_64 build/Npcap job 与 Linux aarch64、Darwin cross builds 在 run `51582938794` 成功；Linux raw、macOS BPF runtime、Java compile 仍待下一轮复验，PPS ABBA 与 native artifact backfill 尚未形成通过证据。
+- 当前待推送 worktree：`D:\ch\project\temp\native-link-push-final-20261224`；已推送基线 `8bc4984`，本轮新增 neighbor smoke 修复与阶段诊断输出尚未提交。
 
 - macOS ARM64 真机 smoke 仍待 GitHub 分配 macOS runner 后手动复跑；代码实现和五平台产物已完成，调用失败保持 fail-open。
 - Windows 需要外部 Npcap，macOS 需要可访问 `/dev/bpf*`；缺少驱动或权限时保持 `available=false`，不伪造能力。

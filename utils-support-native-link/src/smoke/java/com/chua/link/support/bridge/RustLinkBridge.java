@@ -95,9 +95,6 @@ public final class RustLinkBridge {
      * macOS 真机冒烟：读取系统默认 IPv4 网关，触发 ARP 解析，并确认邻居表返回该网关的 MAC。
      */
     private static void macOSNeighborSmoke() throws Exception {
-        if (isSupported()) {
-            throw new IllegalStateException("macOS 原始帧能力应保持 unsupported");
-        }
         if (!neighborSupported()) {
             throw new IllegalStateException("macOS 邻居表能力未加载");
         }
@@ -192,6 +189,7 @@ public final class RustLinkBridge {
         try {
             byte[] payload = String.valueOf(System.nanoTime()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
             byte[] frame = ethernetFrame(0x88B5, null, payload);
+            System.out.println("RAW_STAGE send");
             int written = sendFrame(tx, frame);
             if (written != frame.length) {
                 throw new IllegalStateException("发送原始帧长度不符: " + written);
@@ -204,6 +202,7 @@ public final class RustLinkBridge {
 
             byte[] vlanPayload = ("vlan-" + System.nanoTime()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
             byte[] vlanFrame = ethernetFrame(0x0800, new byte[]{0x60, 0x64}, vlanPayload);
+            System.out.println("RAW_STAGE vlan-send");
             int vlanWritten = sendFrame(tx, vlanFrame);
             if (vlanWritten != vlanFrame.length) {
                 throw new IllegalStateException("发送 VLAN 帧长度不符: " + vlanWritten);
@@ -334,12 +333,24 @@ public final class RustLinkBridge {
                 lengths[i] = raw.length;
             }
             runPpsWarmup(tx, single, batch, offsets, lengths, batchSize);
-            long singleFrames = measureSingle(tx, single, seconds);
-            long batchFrames = measureBatch(tx, batch, offsets, lengths, seconds);
-            System.out.println("PPS_SINGLE frames=" + singleFrames + " seconds=" + seconds
-                    + " pps=" + (singleFrames / (double) seconds));
-            System.out.println("PPS_BATCH frames=" + batchFrames + " batch=" + batchSize
-                    + " seconds=" + seconds + " pps=" + (batchFrames / (double) seconds));
+            long[] singles = new long[4];
+            long[] batches = new long[4];
+            for (int round = 0; round < 4; round++) {
+                if ((round & 1) == 0) {
+                    singles[round] = measureSingle(tx, single, seconds);
+                    batches[round] = measureBatch(tx, batch, offsets, lengths, seconds);
+                } else {
+                    batches[round] = measureBatch(tx, batch, offsets, lengths, seconds);
+                    singles[round] = measureSingle(tx, single, seconds);
+                }
+            }
+            double singleMedian = medianPps(singles, seconds);
+            double batchMedian = medianPps(batches, seconds);
+            System.out.println("PPS_ABBA_SINGLE samples=" + java.util.Arrays.toString(singles)
+                    + " secondsPerSample=" + seconds + " medianPps=" + singleMedian);
+            System.out.println("PPS_ABBA_BATCH samples=" + java.util.Arrays.toString(batches)
+                    + " batch=" + batchSize + " secondsPerSample=" + seconds + " medianPps=" + batchMedian);
+            System.out.println("PPS_ABBA_RATIO batchOverSingle=" + (batchMedian / singleMedian));
         } finally {
             closeSocket(tx);
         }
@@ -379,6 +390,15 @@ public final class RustLinkBridge {
             sentFrames += sent;
         }
         return sentFrames;
+    }
+
+    private static double medianPps(long[] samples, int seconds) {
+        double[] pps = new double[samples.length];
+        for (int i = 0; i < samples.length; i++) {
+            pps[i] = samples[i] / (double) seconds;
+        }
+        Arrays.sort(pps);
+        return (pps[1] + pps[2]) / 2.0;
     }
 
     private static ByteBuffer direct(byte[] bytes) {

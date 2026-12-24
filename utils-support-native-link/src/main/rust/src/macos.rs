@@ -15,7 +15,7 @@ const BPF_ALIGNMENT: usize = 4;
 #[repr(C)]
 struct IfReq {
     name: [c_char; IFNAMSIZ],
-    _value: [u8; 24],
+    _value: [u8; 16],
 }
 
 struct Handle {
@@ -46,8 +46,8 @@ pub fn open(interface: &str, protocol: u16, promiscuous: bool) -> Result<i64, St
         unsafe { libc::close(fd); }
         return Err(format!("设置 BPF 缓冲失败: errno={}", errno()));
     }
-    // Darwin struct ifreq = 16-byte name + 24-byte union (sockaddr/flags/metric/data).
-    let mut ifreq = IfReq { name: [0; IFNAMSIZ], _value: [0; 24] };
+    // Darwin struct ifreq = 16-byte name + 16-byte sockaddr union. BIOCSETIF encodes sizeof(ifreq)=32.
+    let mut ifreq = IfReq { name: [0; IFNAMSIZ], _value: [0; 16] };
     let bytes = interface.as_bytes();
     if bytes.is_empty() || bytes.len() >= IFNAMSIZ {
         unsafe { libc::close(fd); }
