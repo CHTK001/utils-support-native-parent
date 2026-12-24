@@ -392,15 +392,19 @@ jobs:
               lib.sysinformer_free_string(p)
               e = json.loads(raw)
               if e.get("ok") is not True:
+                  # 同时发 ::error 注解，便于在 check-run annotations 里定位失败原因
+                  print(f"::error title=sysinformer-{op}::{op} ok != true: {e.get('error')}")
                   print(f"ASSERT FAIL {op} ok != true: {e.get('error')}")
                   failures += 1
                   continue
               data = e.get("data") or []
               if len(data) < min_n:
+                  print(f"::error title=sysinformer-{op}::{op} 只返回 {len(data)} 条（期望 >= {min_n}）样本: {repr(data[:2])[:200]}")
                   print(f"ASSERT FAIL {op} 只返回 {len(data)} 条（期望 >= {min_n}）")
                   failures += 1
                   continue
               if field and not all(d.get(field) is not None for d in data[:10]):
+                  print(f"::error title=sysinformer-{op}::{op} 有项缺少字段 {field} 样本: {repr(data[:1])[:200]}")
                   print(f"ASSERT FAIL {op} 有项缺少字段 {field}")
                   failures += 1
                   continue
