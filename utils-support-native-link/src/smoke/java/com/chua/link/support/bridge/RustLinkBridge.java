@@ -2,6 +2,7 @@ package com.chua.link.support.bridge;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
@@ -32,7 +33,18 @@ public final class RustLinkBridge {
 
     static native int sendFrame(long handle, byte[] frame) throws IOException;
 
+    static native int sendFrameDirect(long handle, ByteBuffer frame, int offset, int length) throws IOException;
+
+    static native int sendBatchDirect(long handle, ByteBuffer[] frames, int[] offsets, int[] lengths)
+            throws IOException;
+
     static native byte[] receiveFrame(long handle, int timeoutMillis) throws IOException;
+
+    static native int receiveFrameDirect(long handle, ByteBuffer frame, int offset, int capacity,
+                                         int timeoutMillis) throws IOException;
+
+    static native int receiveBatchDirect(long handle, ByteBuffer frame, int offset, int capacity,
+                                         int maxFrames, int timeoutMillis, int[] lengths) throws IOException;
 
     static native void setPromiscuous(long handle, boolean enabled) throws IOException;
 
@@ -128,6 +140,21 @@ public final class RustLinkBridge {
             macOSNeighborSmoke();
             return;
         }
+        if (args.length == 2 && "--neighbor".equals(args[0])) {
+            System.load(new File(args[1]).getAbsolutePath());
+            neighborSmoke();
+            return;
+        }
+        if (args.length >= 4 && "--pps".equals(args[0])) {
+            System.load(new File(args[1]).getAbsolutePath());
+            ppsSmoke(args[2], Integer.parseInt(args[3]), args.length >= 5 ? Integer.parseInt(args[4]) : 32);
+            return;
+        }
+        if (args.length == 3 && "--raw".equals(args[0])) {
+            System.load(new File(args[1]).getAbsolutePath());
+            rawSmoke(args[2]);
+            return;
+        }
         if (args.length != 1) {
             throw new IllegalArgumentException("usage: RustLinkBridge <path-to-native-library> "
                     + "| --macos-neighbor <path-to-librust_link.dylib>");
@@ -150,10 +177,17 @@ public final class RustLinkBridge {
         }
         System.out.println("VERSION=" + version);
 
-        long tx = openSocket("lo", 0x0003, false);
-        long rx = openSocket("lo", 0x0003, false);
+        rawSmoke("lo");
+    }
+
+    private static void rawSmoke(String interfaceName) throws Exception {
+        if (!isSupported()) {
+            throw new IllegalStateException("当前平台 raw-frame 后端不可用");
+        }
+        long tx = openSocket(interfaceName, 0x0003, false);
+        long rx = openSocket(interfaceName, 0x0003, false);
         if (tx <= 0 || rx <= 0) {
-            throw new IllegalStateException("lo 打开原始 socket 失败: tx=" + tx + " rx=" + rx);
+            throw new IllegalStateException(interfaceName + " 打开原始 socket 失败: tx=" + tx + " rx=" + rx);
         }
         try {
             byte[] payload = String.valueOf(System.nanoTime()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -180,9 +214,18 @@ public final class RustLinkBridge {
             }
             System.out.println("VLAN_LOOPBACK_OK len=" + vlanReceived.length + " tpid=0x8100 tci=0x6064");
 
-            setPromiscuous(tx, true);
-            setPromiscuous(tx, false);
-            System.out.println("PROMISC_TOGGLE_OK");
+            batchLoopback(tx, interfaceName);
+
+            try {
+                setPromiscuous(tx, true);
+                setPromiscuous(tx, false);
+                System.out.println("PROMISC_TOGGLE_OK");
+            } catch (IOException reopenRequired) {
+                if (!reopenRequired.getMessage().contains("重新打开")) {
+                    throw reopenRequired;
+                }
+                System.out.println("PROMISC_REOPEN_REQUIRED");
+            }
 
             byte[] timeout = receiveFrame(rx, 100);
             if (timeout != null && timeout.length > 0) {
@@ -231,5 +274,124 @@ public final class RustLinkBridge {
             System.out.println("RECV_CANDIDATE len=" + frame.length);
         }
         return null;
+    }
+
+    private static void batchLoopback(long tx, String interfaceName) throws IOException {
+        long rx = openSocket(interfaceName, 0x88B6, false);
+        if (rx <= 0) {
+            throw new IllegalStateException("batch receive socket 打开失败");
+        }
+        try {
+            byte[] first = ethernetFrame(0x88B6, null,
+                    ("batch-a-" + System.nanoTime()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] second = ethernetFrame(0x88B6, null,
+                    ("batch-b-" + System.nanoTime()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            ByteBuffer firstBuffer = direct(first);
+            ByteBuffer secondBuffer = direct(second);
+            int sent = sendBatchDirect(tx, new ByteBuffer[]{firstBuffer, secondBuffer},
+                    new int[]{0, 0}, new int[]{first.length, second.length});
+            if (sent != 2) {
+                throw new IllegalStateException("batch send 数量不符: " + sent);
+            }
+            ByteBuffer received = ByteBuffer.allocateDirect(65536);
+            int[] lengths = new int[2];
+            int count = receiveBatchDirect(rx, received, 0, received.capacity(), 2, 1000, lengths);
+            if (count != 2 || lengths[0] != first.length || lengths[1] != second.length) {
+                throw new IllegalStateException("batch receive 数量/长度不符: count=" + count
+                        + " lengths=" + Arrays.toString(lengths));
+            }
+            byte[] actualFirst = readDirect(received, 0, lengths[0]);
+            byte[] actualSecond = readDirect(received, lengths[0], lengths[1]);
+            if (!Arrays.equals(first, actualFirst) || !Arrays.equals(second, actualSecond)) {
+                throw new IllegalStateException("batch receive 帧内容不一致");
+            }
+            System.out.println("BATCH_LOOPBACK_OK frames=2");
+        } finally {
+            closeSocket(rx);
+        }
+    }
+
+    private static void ppsSmoke(String interfaceName, int seconds, int batchSize) throws Exception {
+        if (!isSupported()) {
+            System.out.println("PPS_SKIPPED native raw-frame backend unavailable");
+            return;
+        }
+        if (seconds <= 0 || batchSize <= 0) {
+            throw new IllegalArgumentException("seconds 和 batchSize 必须大于 0");
+        }
+        long tx = openSocket(interfaceName, 0x0003, false);
+        if (tx <= 0) {
+            throw new IllegalStateException("PPS socket 打开失败: " + interfaceName);
+        }
+        try {
+            byte[] raw = ethernetFrame(0x88B7, null, "pps".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            ByteBuffer single = direct(raw);
+            ByteBuffer[] batch = new ByteBuffer[batchSize];
+            int[] offsets = new int[batchSize];
+            int[] lengths = new int[batchSize];
+            for (int i = 0; i < batchSize; i++) {
+                batch[i] = direct(raw);
+                lengths[i] = raw.length;
+            }
+            runPpsWarmup(tx, single, batch, offsets, lengths, batchSize);
+            long singleFrames = measureSingle(tx, single, seconds);
+            long batchFrames = measureBatch(tx, batch, offsets, lengths, seconds);
+            System.out.println("PPS_SINGLE frames=" + singleFrames + " seconds=" + seconds
+                    + " pps=" + (singleFrames / (double) seconds));
+            System.out.println("PPS_BATCH frames=" + batchFrames + " batch=" + batchSize
+                    + " seconds=" + seconds + " pps=" + (batchFrames / (double) seconds));
+        } finally {
+            closeSocket(tx);
+        }
+    }
+
+    private static void runPpsWarmup(long handle, ByteBuffer single, ByteBuffer[] batch,
+                                     int[] offsets, int[] lengths, int batchSize) throws IOException {
+        long deadline = System.nanoTime() + 500_000_000L;
+        while (System.nanoTime() < deadline) {
+            sendFrameDirect(handle, single, 0, single.remaining());
+            sendBatchDirect(handle, batch, offsets, lengths);
+        }
+    }
+
+    private static long measureSingle(long handle, ByteBuffer frame, int seconds) throws IOException {
+        long deadline = System.nanoTime() + seconds * 1_000_000_000L;
+        long frames = 0;
+        while (System.nanoTime() < deadline) {
+            int sent = sendFrameDirect(handle, frame, 0, frame.remaining());
+            if (sent <= 0) {
+                break;
+            }
+            frames++;
+        }
+        return frames;
+    }
+
+    private static long measureBatch(long handle, ByteBuffer[] frames, int[] offsets,
+                                     int[] lengths, int seconds) throws IOException {
+        long deadline = System.nanoTime() + seconds * 1_000_000_000L;
+        long sentFrames = 0;
+        while (System.nanoTime() < deadline) {
+            int sent = sendBatchDirect(handle, frames, offsets, lengths);
+            if (sent <= 0) {
+                break;
+            }
+            sentFrames += sent;
+        }
+        return sentFrames;
+    }
+
+    private static ByteBuffer direct(byte[] bytes) {
+        ByteBuffer buffer = ByteBuffer.allocateDirect(bytes.length);
+        buffer.put(bytes).flip();
+        return buffer;
+    }
+
+    private static byte[] readDirect(ByteBuffer buffer, int offset, int length) {
+        ByteBuffer view = buffer.duplicate();
+        view.position(offset).limit(offset + length);
+        byte[] bytes = new byte[length];
+        view.get(bytes);
+        return bytes;
     }
 }

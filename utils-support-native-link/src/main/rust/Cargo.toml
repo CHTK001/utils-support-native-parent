@@ -12,12 +12,12 @@ crate-type = ["cdylib"]
 
 [dependencies]
 jni = "0.21"
+libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# Linux 使用内核 AF_PACKET 原始套接字，不引入 libc/pnet/npcap 等额外 crate；
-# Windows / macOS 的原始链路层帧明确报告不支持（需要 Npcap/BPF 与提权）；
-# 邻居表读取仍按各平台实现，用于 scatter ARP 预过滤。
+# Linux 使用 AF_PACKET/sendmmsg/TPACKET_V3，不引入 pnet/npcap 等额外 crate；
+# Windows 运行期动态解析 Npcap，macOS 使用系统 BPF；邻居表读取按各平台实现。
 
 [features]
 default = []

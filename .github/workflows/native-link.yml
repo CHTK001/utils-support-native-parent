@@ -4,9 +4,9 @@ name: native-link
 # macOS x86_64 / macOS arm64 交叉编译。
 # 产物回填到分支 build/link-native-artifacts，由维护者合并到 main。
 #
-# 原始帧 socket 只支持 Linux（AF_PACKET）；Windows/macOS 同时构建邻居表 JNI，供
-# scatter ARP 预过滤使用，原始帧 API 仍显式返回 unsupported。校验流程：架构 → JNI
-# 导出符号（整 token 匹配）→ Linux x86_64 腿上以 root/CAP_NET_RAW 跑真实 lo 原始帧 /
+# 原始帧 socket 按 Linux AF_PACKET、Windows Npcap、macOS BPF 构建；Linux 提供
+# sendmmsg + TPACKET_V3 ring，Windows 提供可用时的 Npcap send queue，macOS 逐帧 BPF write。
+# 校验流程：架构 → JNI 导出符号（整 token 匹配）→ Linux x86_64 腿上以 root/CAP_NET_RAW 跑真实 lo 原始帧 /
 # 802.1Q VLAN 回环冒烟。macOS arm64 真机邻居表冒烟见独立的
 # native-link-macos-smoke.yml，避免 runner 队列阻塞五平台产物回填。
 
@@ -192,8 +192,12 @@ jobs:
                 Java_com_chua_link_support_bridge_RustLinkBridge_neighborSupported \
                 Java_com_chua_link_support_bridge_RustLinkBridge_neighborProbe \
                 Java_com_chua_link_support_bridge_RustLinkBridge_openSocket \
-                Java_com_chua_link_support_bridge_RustLinkBridge_sendFrame \
-                Java_com_chua_link_support_bridge_RustLinkBridge_receiveFrame \
+                 Java_com_chua_link_support_bridge_RustLinkBridge_sendFrame \
+                 Java_com_chua_link_support_bridge_RustLinkBridge_sendFrameDirect \
+                 Java_com_chua_link_support_bridge_RustLinkBridge_sendBatchDirect \
+                 Java_com_chua_link_support_bridge_RustLinkBridge_receiveFrame \
+                 Java_com_chua_link_support_bridge_RustLinkBridge_receiveFrameDirect \
+                 Java_com_chua_link_support_bridge_RustLinkBridge_receiveBatchDirect \
                 Java_com_chua_link_support_bridge_RustLinkBridge_setPromiscuous \
                 Java_com_chua_link_support_bridge_RustLinkBridge_closeSocket"
           for sym in $NEED; do
@@ -213,14 +217,13 @@ jobs:
 
       - name: JNI runtime smoke (neighbor table)
         if: matrix.platform == 'windows-x86_64'
-        # Windows 上原始帧不可用（需 Npcap），冒烟验证邻居表：能力可用 + 返回结构合法。
-        # runner 上没有同网段对端，不断言命中具体 IP。
+        # 邻居表 smoke 与 Npcap raw smoke 分离；Npcap 安装后不使用 lo 假设。
         run: |
           rm -rf target/smoke
           javac -encoding UTF-8 -d target/smoke \
             utils-support-native-link/src/smoke/java/com/chua/link/support/bridge/RustLinkBridge.java
           "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
-            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge "$(pwd)/$LIB_PATH"
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --neighbor "$(pwd)/$LIB_PATH"
 
       - name: JNI runtime smoke (root/CAP_NET_RAW raw + VLAN loopback)
         if: matrix.smoke != false && matrix.platform == 'linux-x86_64'
@@ -232,6 +235,38 @@ jobs:
             utils-support-native-link/src/smoke/java/com/chua/link/support/bridge/RustLinkBridge.java
           sudo env "PATH=$PATH" "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
             -cp target/smoke com.chua.link.support.bridge.RustLinkBridge "$(pwd)/$LIB_PATH"
+
+      - name: JNI runtime smoke (Linux batch + PPS)
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          javac -encoding UTF-8 -d target/smoke \
+            utils-support-native-link/src/smoke/java/com/chua/link/support/bridge/RustLinkBridge.java
+          sudo env "PATH=$PATH" "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --raw "$(pwd)/$LIB_PATH" lo
+          sudo env "PATH=$PATH" "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --pps "$(pwd)/$LIB_PATH" lo 5 32
+
+      - name: JNI runtime smoke (Windows Npcap raw + PPS)
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          $npcap = Join-Path $env:WINDIR 'System32\Npcap\wpcap.dll'
+          if (-not (Test-Path $npcap)) {
+            Write-Host "PPS_SKIPPED Npcap not installed: $npcap"
+            exit 0
+          }
+          $adapter = Get-NetAdapter | Where-Object {
+            $_.Status -eq 'Up' -and $_.HardwareInterface -and $_.Name -notmatch 'Npcap|Loopback'
+          } | Select-Object -First 1
+          if ($null -eq $adapter) {
+            Write-Host 'PPS_SKIPPED no active physical adapter'
+            exit 0
+          }
+          javac -encoding UTF-8 -d target/smoke utils-support-native-link/src/smoke/java/com/chua/link/support/bridge/RustLinkBridge.java
+          & "$env:JAVA_HOME\bin\java.exe" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED `
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --raw "$env:GITHUB_WORKSPACE\$env:LIB_PATH" $adapter.Name
+          & "$env:JAVA_HOME\bin\java.exe" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED `
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --pps "$env:GITHUB_WORKSPACE\$env:LIB_PATH" $adapter.Name 5 32
 
       - name: Stage artifact for upload
         run: |
@@ -315,4 +350,37 @@ jobs:
             echo "::error title=回填失败（exit $code）::$msg"
             exit "$code"
           fi
-          echo "产物已推送到 $BRANCH，等待维护者合并"
+           echo "产物已推送到 $BRANCH，等待维护者合并"
+
+  macos-runtime:
+    name: macOS BPF runtime / PPS
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Build native library on macOS runner
+        shell: bash
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin \
+            --manifest-path utils-support-native-link/src/main/rust/Cargo.toml
+          test -f utils-support-native-link/src/main/rust/target/x86_64-apple-darwin/release/librust_link.dylib
+      - name: BPF raw batch loopback and PPS
+        shell: bash
+        run: |
+          rm -rf target/smoke
+          mkdir -p target/smoke
+          javac -encoding UTF-8 -d target/smoke \
+            utils-support-native-link/src/smoke/java/com/chua/link/support/bridge/RustLinkBridge.java
+          IFACE=$(route -n get default | awk '/interface:/{print $2; exit}')
+          test -n "$IFACE" || { echo 'PPS_SKIPPED no default interface'; exit 0; }
+          echo "BPF_INTERFACE=$IFACE"
+          sudo "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --raw \
+            "$(pwd)/utils-support-native-link/src/main/rust/target/x86_64-apple-darwin/release/librust_link.dylib" "$IFACE"
+          sudo "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --pps \
+            "$(pwd)/utils-support-native-link/src/main/rust/target/x86_64-apple-darwin/release/librust_link.dylib" "$IFACE" 5 32

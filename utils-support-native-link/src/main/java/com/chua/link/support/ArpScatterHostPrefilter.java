@@ -73,7 +73,7 @@ public final class ArpScatterHostPrefilter implements ScatterHostPrefilter {
     }
 
     /**
-     * 链路层原始帧能力（仅 Linux；原生库异常时按不可用处理）。
+     * 链路层原始帧能力（按平台后端判断；原生库异常时按不可用处理）。
      *
      * @return true 表示可用
      */

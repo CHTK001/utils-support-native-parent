@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 
 /**
  * Rust 链路层原始套接字原生桥（JNI 声明 + 库加载）。
@@ -89,7 +90,7 @@ public final class RustLinkBridge {
     }
 
     /**
-     * 当前平台是否支持低成本链路层原始 socket（仅 Linux AF_PACKET 为 true）。
+     * 当前平台是否支持链路层原始 socket（Linux AF_PACKET / Windows Npcap / macOS BPF）。
      *
      * @return true 表示可用
      */
@@ -105,7 +106,7 @@ public final class RustLinkBridge {
     /**
      * 当前平台是否支持「低成本读取邻居表」。
      *
-     * <p>与 {@link #isSupported()} 不同：链路层原始帧只在 Linux 可用，
+     * <p>与 {@link #isSupported()} 不同：邻居表能力在多个平台可用，
      * 而邻居表读取在 Linux（{@code /proc/net/arp}）、Windows（{@code GetIpNetTable}）
      * 与 macOS（{@code sysctl(NET_RT_FLAGS)}）都已实现。scatter 的 ARP 预过滤只依赖后者。</p>
      *
@@ -149,6 +150,34 @@ public final class RustLinkBridge {
     public static native int sendFrame(long handle, byte[] frame) throws IOException;
 
     /**
+     * 直接从 direct ByteBuffer 发送一段完整帧，避免 JNI byte[] 拷贝。
+     *
+     * @param handle 原生句柄
+     * @param frame direct buffer
+     * @param offset buffer 内起始偏移
+     * @param length 帧长度
+     * @return 实际发送字节数
+     * @throws IOException 发送失败或 buffer 不是 direct buffer
+     */
+    public static native int sendFrameDirect(long handle, ByteBuffer frame, int offset, int length)
+            throws IOException;
+
+    /**
+     * 一次 JNI 调用提交多个 direct frame；Linux 使用 sendmmsg，Windows 优先使用 Npcap
+     * send queue，macOS 在一次 JNI 调用中执行多次 BPF write。offset/length 一一对应，
+     * 调用方 buffer position 不变。
+     *
+     * @param handle 原生句柄
+     * @param frames direct buffers
+     * @param offsets 有效区间起点
+     * @param lengths 有效区间长度
+     * @return 实际接受的帧数
+     * @throws IOException 发送失败或输入非法
+     */
+    public static native int sendBatchDirect(long handle, ByteBuffer[] frames, int[] offsets, int[] lengths)
+            throws IOException;
+
+    /**
      * 接收一帧以太网帧。
      *
      * @param handle        原生句柄
@@ -157,6 +186,38 @@ public final class RustLinkBridge {
      * @throws IOException 接收失败或连接已关闭
      */
     public static native byte[] receiveFrame(long handle, int timeoutMillis) throws IOException;
+
+    /**
+     * 直接把一帧写入 direct ByteBuffer。
+     *
+     * @param handle 原生句柄
+     * @param frame direct buffer
+     * @param offset 写入偏移
+     * @param capacity 可写容量
+     * @param timeoutMillis 超时毫秒
+     * @return 实际帧长度，超时为 0
+     * @throws IOException 接收失败或 buffer 空间不足
+     */
+    public static native int receiveFrameDirect(long handle, ByteBuffer frame, int offset, int capacity,
+                                                 int timeoutMillis) throws IOException;
+
+    /**
+     * 批量把多帧写入同一 direct ByteBuffer；帧长度按顺序写入 lengths。
+     * Linux 使用 TPACKET_V3 ring，其他平台使用各自后端的单次 JNI 批量路径。
+     *
+     * @param handle 原生句柄
+     * @param frame 接收缓冲
+     * @param offset 写入起点
+     * @param capacity 可写容量
+     * @param maxFrames 最多接收帧数
+     * @param timeoutMillis 首帧等待超时
+     * @param lengths 长度输出数组
+     * @return 接收帧数
+     * @throws IOException 接收失败或参数无效
+     */
+    public static native int receiveBatchDirect(long handle, ByteBuffer frame, int offset, int capacity,
+                                                int maxFrames, int timeoutMillis, int[] lengths)
+            throws IOException;
 
     /**
      * 动态设置混杂模式。

@@ -13,10 +13,9 @@ import java.util.Objects;
 /**
  * {@link LinkSocketProvider} 的 native 实现（Rust {@code rust_link} JNI）。
  *
- * <p>当前只有 Linux {@code AF_PACKET} 原始帧可用；Windows / macOS 的
- * {@link RustLinkBridge#isSupported()} 返回 {@code false}，因此 {@link #available()} 为
- * {@code false}，门户 {@link LinkSocket#open(LinkSocketOptions)} 会明确抛出 {@link IOException}，
- * 不伪造能力。Linux 上原生库加载成功且平台受支持时由本类打开真实原始 socket。</p>
+ * <p>Linux 使用 {@code AF_PACKET}，Windows 使用已安装的 Npcap，macOS 使用 BPF；
+ * 动态库加载成功且平台后端可用时由本类打开真实原始 socket。缺少 Npcap/BPF、权限不足
+ * 或平台后端不可用时返回 false 并由门户给出可读 IOException。</p>
  *
  * @author CH
  * @since 4.0.0.51
@@ -42,18 +41,34 @@ public final class NativeLinkSocketProvider implements LinkSocketProvider {
                     + (error == null ? "" : ": " + rootMessage(error)));
         }
         if (!RustLinkBridge.isSupported()) {
-            throw new IOException("当前平台不支持链路层原始 socket（仅 Linux AF_PACKET 可用）");
+            throw new IOException("当前平台链路层原始 socket 后端不可用（Linux 需 CAP_NET_RAW，"
+                    + "Windows 需 Npcap，macOS 需 BPF 权限）");
         }
         LinkDevice device = LinkDevice.find(options.deviceName());
-        if (device == null) {
+        if (device == null && !isExternalDeviceNameAllowed()) {
             throw new IOException("网卡不存在: " + options.deviceName());
         }
-        long opened = RustLinkBridge.openSocket(options.deviceName(), options.etherType(),
-                options.promiscuous());
+        if (device == null) {
+            device = new LinkDevice(options.deviceName(), -1, null, 0,
+                    false, false, false, false, false);
+        }
+        long opened;
+        try {
+            opened = RustLinkBridge.openSocket(options.deviceName(), options.etherType(),
+                    options.promiscuous());
+        } catch (UnsatisfiedLinkError legacyNativeArtifact) {
+            throw new IOException("当前 native-link 二进制缺少所需 JNI 符号，请重建对应平台 native 资源", legacyNativeArtifact);
+        }
         if (opened <= 0) {
             throw new IOException("打开链路层 socket 失败: " + options.deviceName());
         }
         return new NativeLinkSocket(options, device, opened);
+    }
+
+    /** Windows Npcap 名称是 \Device\NPF_{GUID}，macOS BPF 使用外部设备名。 */
+    private static boolean isExternalDeviceNameAllowed() {
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        return os.contains("win") || os.contains("mac") || os.contains("darwin");
     }
 
     /**
