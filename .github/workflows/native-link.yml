@@ -230,11 +230,28 @@ jobs:
         # GitHub ubuntu runner 的普通用户没有 CAP_NET_RAW，这里用 sudo 以 root 运行；
         # 冒烟类只包含最小 JNI 声明，不依赖 common-starter / Maven，直接加载刚构建的 .so。
         run: |
+          set -o pipefail
           rm -rf target/smoke
           javac -encoding UTF-8 -d target/smoke \
             utils-support-native-link/src/smoke/java/com/chua/link/support/bridge/RustLinkBridge.java
+          LOG="$RUNNER_TEMP/native-link-linux-raw.log"
+          set +e
           sudo env "PATH=$PATH" "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
-            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge "$(pwd)/$LIB_PATH"
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge "$(pwd)/$LIB_PATH" 2>&1 | tee "$LOG"
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            MSG=$(tail -c 2400 "$LOG" | tr -d '\r' | tr '\n' ' ' \
+              | sed 's/%/%25/g; s/:/%3A/g; s/,/%2C/g')
+            echo "::error title=Linux raw smoke details::$MSG"
+            {
+              echo '### Linux raw smoke failure details'
+              echo '```'
+              tail -c 12000 "$LOG"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$RC"
+          fi
 
       - name: JNI runtime smoke (Linux batch + PPS)
         if: matrix.platform == 'linux-x86_64'
@@ -371,6 +388,7 @@ jobs:
       - name: BPF raw batch loopback and PPS
         shell: bash
         run: |
+          set -o pipefail
           rm -rf target/smoke
           mkdir -p target/smoke
           javac -encoding UTF-8 -d target/smoke \
@@ -378,9 +396,31 @@ jobs:
           IFACE=$(route -n get default | awk '/interface:/{print $2; exit}')
           test -n "$IFACE" || { echo 'PPS_SKIPPED no default interface'; exit 0; }
           echo "BPF_INTERFACE=$IFACE"
-          sudo "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
-            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --raw \
-            "$(pwd)/utils-support-native-link/src/main/rust/target/x86_64-apple-darwin/release/librust_link.dylib" "$IFACE"
-          sudo "$JAVA_HOME/bin/java" -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
-            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --pps \
-            "$(pwd)/utils-support-native-link/src/main/rust/target/x86_64-apple-darwin/release/librust_link.dylib" "$IFACE" 5 32
+          run_with_diagnostic() {
+            LABEL="$1"
+            shift
+            LOG="$RUNNER_TEMP/native-link-${LABEL}.log"
+            set +e
+            "$@" 2>&1 | tee "$LOG"
+            RC=${PIPESTATUS[0]}
+            set -e
+            if [ "$RC" -ne 0 ]; then
+              MSG=$(tail -c 2400 "$LOG" | tr -d '\r' | tr '\n' ' ' \
+                | sed 's/%/%25/g; s/:/%3A/g; s/,/%2C/g')
+              echo "::error title=${LABEL} details::$MSG"
+              {
+                echo "### ${LABEL} failure details"
+                echo '```'
+                tail -c 12000 "$LOG"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              return "$RC"
+            fi
+          }
+          LIB="$(pwd)/utils-support-native-link/src/main/rust/target/x86_64-apple-darwin/release/librust_link.dylib"
+          run_with_diagnostic macos-bpf-raw sudo "$JAVA_HOME/bin/java" \
+            -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --raw "$LIB" "$IFACE"
+          run_with_diagnostic macos-bpf-pps sudo "$JAVA_HOME/bin/java" \
+            -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED \
+            -cp target/smoke com.chua.link.support.bridge.RustLinkBridge --pps "$LIB" "$IFACE" 5 32
