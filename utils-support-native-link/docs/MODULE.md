@@ -58,10 +58,10 @@
 
 ## 6. 任务：未完成
 
-- Linux x86_64 raw smoke 在 run `51590601297` 已通过自定义帧、VLAN、batch 和混杂模式，失败点是 smoke 收尾时把回环队列中残留的 34 字节帧误判为异常；native 收发链路没有在该步骤失败，现改为有限时间排空回环队列后再断言超时。
+- Linux x86_64 raw smoke 在 run `51590601297` 已通过自定义帧、VLAN、batch 和混杂模式，失败点是 smoke 收尾时把回环队列中残留的 34 字节帧误判为异常；现改为完整 500ms 窗口持续排空回环队列，再做最终 timeout 断言，避免一次空读造成时序假红。
 - macOS BPF runtime 在 run `51590601297` 公开 `RAW_STAGE send` 后 `errno=22`；XNU BPF 文档明确要求 `read()` buffer 必须等于 `BIOCSBLEN/BIOCGBLEN` 返回值。`Handle` 现保存 ioctl 回写的 `buffer_len`，读取时使用该固定大小；`IfReq` 仍按 32 字节 Darwin ABI 布局。
-- Windows x86_64 build/Npcap job 与 Linux aarch64、Darwin cross builds 在 run `51582938794` 成功；Linux raw、macOS BPF runtime、Java compile 仍待下一轮复验，PPS ABBA 与 native artifact backfill 尚未形成通过证据。
-- 当前待推送 worktree：`D:\ch\project\temp\native-link-push-final-20261224`；已推送基线 `8bc4984`，本轮新增 neighbor smoke 修复与阶段诊断输出尚未提交。
+- Windows x86_64 build/Npcap job 与 Linux aarch64、Darwin cross builds 在 run `51590601297` 成功；Linux raw 与 macOS BPF runtime 的代码修复待下一轮复验，Java compile 仍因公开 annotation 未给出具体编译日志而未定性，PPS ABBA 与 native artifact backfill 尚未形成通过证据。
+- 当前待推送 worktree：`D:\ch\project\temp\native-link-push-final-20261224`；远端仍为 `8046424`，本地 `dbe93e0` 已完成 BPF 固定 buffer 修复，另有 Linux smoke 收尾窗口调整待提交；GitHub 443 与本机 7897 代理均不可用。
 
 - macOS ARM64 真机 smoke 仍待 GitHub 分配 macOS runner 后手动复跑；代码实现和五平台产物已完成，调用失败保持 fail-open。
 - Windows 需要外部 Npcap，macOS 需要可访问 `/dev/bpf*`；缺少驱动或权限时保持 `available=false`，不伪造能力。

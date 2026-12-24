@@ -280,10 +280,9 @@ public final class RustLinkBridge {
         int drained = 0;
         while (System.nanoTime() < deadline) {
             byte[] frame = receiveFrame(handle, 25);
-            if (frame == null || frame.length == 0) {
-                break;
+            if (frame != null && frame.length > 0) {
+                drained++;
             }
-            drained++;
         }
         return drained;
     }
