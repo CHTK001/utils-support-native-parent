@@ -649,19 +649,23 @@ mod linux {
                 return Err(message);
             }
         }
-        // Linux 4.20+ 可忽略本机发出的回环帧；旧内核失败可忽略（仍可工作，只是会收到自己发出的帧）。
-        let one: c_int = 1;
-        unsafe {
-            setsockopt(
-                fd,
-                SOL_PACKET,
-                PACKET_IGNORE_OUTGOING,
-                &one as *const c_int as *const c_void,
-                size_of::<c_int>() as SockLen,
-            );
+        // 物理网卡可忽略本机发出的帧；loopback smoke/诊断需要回读自己的注入帧，
+        // 因此不能在 lo/lo0 上设置 PACKET_IGNORE_OUTGOING。
+        if !ifname.eq_ignore_ascii_case("lo") && !ifname.eq_ignore_ascii_case("lo0") {
+            let one: c_int = 1;
+            unsafe {
+                setsockopt(
+                    fd,
+                    SOL_PACKET,
+                    PACKET_IGNORE_OUTGOING,
+                    &one as *const c_int as *const c_void,
+                    size_of::<c_int>() as SockLen,
+                );
+            }
         }
         // 请求 PACKET_AUXDATA：内核会把被 VLAN 卸载剥离的 802.1Q/802.1ad 标签放在控制消息里，
         // receive() 读取后把它重新拼回以太网帧，保证 LinkSocket.receive 交付完整链路层帧。
+        let one: c_int = 1;
         unsafe {
             setsockopt(
                 fd,
