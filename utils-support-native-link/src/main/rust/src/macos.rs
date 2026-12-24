@@ -1,6 +1,5 @@
 use libc::{c_char, c_int, c_ulong, c_void};
 use std::ffi::CString;
-use std::mem::size_of;
 use std::path::Path;
 use std::ptr;
 
@@ -11,6 +10,7 @@ const BIOCSETIF: c_ulong = 0x8020426c;
 const BIOCSHDRCMPLT: c_ulong = 0x80044275;
 const BIOCIMMEDIATE: c_ulong = 0x80044270;
 const BPF_ALIGNMENT: usize = 4;
+const BPF_HEADER_MIN: usize = 18;
 
 #[repr(C)]
 struct IfReq {
@@ -160,13 +160,15 @@ fn next_bpf_frame(pending: &Pending) -> Result<Option<(&[u8], usize)>, String> {
     if pending.offset >= pending.bytes.len() { return Ok(None); }
     let offset = pending.offset;
     let rest = &pending.bytes[offset..];
-    if rest.len() < size_of::<libc::bpf_hdr>() { return Err("BPF 返回的帧头不完整".to_string()); }
-    let header = unsafe { ptr::read_unaligned(rest.as_ptr() as *const libc::bpf_hdr) };
-    let header_len = header.bh_hdrlen as usize;
-    let frame_len = header.bh_caplen as usize;
+    // XNU's bpf_hdr uses timeval32 on LP64: caplen@8, datalen@12, hdrlen@16.
+    // The C struct can have tail padding (sizeof == 20), while bh_hdrlen is 18
+    // or a larger aligned value. Applications must use bh_hdrlen, not sizeof.
+    if rest.len() < BPF_HEADER_MIN { return Err("BPF 返回的帧头不完整".to_string()); }
+    let frame_len = u32::from_ne_bytes([rest[8], rest[9], rest[10], rest[11]]) as usize;
+    let header_len = u16::from_ne_bytes([rest[16], rest[17]]) as usize;
     let end = offset.checked_add(header_len).and_then(|value| value.checked_add(frame_len))
         .ok_or_else(|| "BPF 帧长度溢出".to_string())?;
-    if header_len < size_of::<libc::bpf_hdr>() || end > pending.bytes.len() {
+    if header_len < BPF_HEADER_MIN || end > pending.bytes.len() {
         return Err("BPF 返回的帧边界无效".to_string());
     }
     let aligned_len = (header_len + frame_len + BPF_ALIGNMENT - 1) & !(BPF_ALIGNMENT - 1);

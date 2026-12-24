@@ -58,8 +58,8 @@
 
 ## 6. 任务：未完成
 
-- Linux x86_64 raw smoke 在 run `51590601297` 已通过自定义帧、VLAN、batch 和混杂模式，失败点是 smoke 收尾时把回环队列中残留的 34 字节帧误判为异常；现改为完整 500ms 窗口持续排空回环队列，再做最终 timeout 断言，避免一次空读造成时序假红。
-- macOS BPF runtime 在 run `51590601297` 公开 `RAW_STAGE send` 后 `errno=22`；XNU BPF 文档明确要求 `read()` buffer 必须等于 `BIOCSBLEN/BIOCGBLEN` 返回值。`Handle` 现保存 ioctl 回写的 `buffer_len`，读取时使用该固定大小；`IfReq` 仍按 32 字节 Darwin ABI 布局。
+- Linux x86_64 raw smoke 在 run `51593762239` 已通过自定义帧、VLAN、batch、混杂模式和残帧排空；最后仍被 `ETH_P_ALL` socket 收到的 74 字节 runner 背景帧误判为 timeout 失败。现改用无生产者的专用 EtherType `0x88B8` socket 做 timeout 断言。
+- macOS BPF runtime 在 run `51593762239` 已越过固定 buffer 的 `errno=22`，当前失败为 BPF 记录边界解析；XNU 的 `bpf_hdr` 在 LP64 下 C `sizeof` 含尾部 padding，`bh_hdrlen` 最小有效值为 18。解析现按 XNU 字段偏移读取 `caplen@8` / `hdrlen@16`，不再拿 `sizeof(libc::bpf_hdr)` 判边界。
 - Windows x86_64 build/Npcap job 与 Linux aarch64、Darwin cross builds 在 run `51590601297` 成功；Linux raw 与 macOS BPF runtime 的代码修复待下一轮复验，Java compile 仍因公开 annotation 未给出具体编译日志而未定性，PPS ABBA 与 native artifact backfill 尚未形成通过证据。
 - 当前待推送 worktree：`D:\ch\project\temp\native-link-push-final-20261224`；远端仍为 `8046424`，本地 `dbe93e0` 已完成 BPF 固定 buffer 修复，另有 Linux smoke 收尾窗口调整待提交；GitHub 443 与本机 7897 代理均不可用。
 

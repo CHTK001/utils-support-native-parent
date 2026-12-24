@@ -181,12 +181,19 @@ public final class RustLinkBridge {
         if (!isSupported()) {
             throw new IllegalStateException("当前平台 raw-frame 后端不可用");
         }
-        long tx = openSocket(interfaceName, 0x0003, false);
-        long rx = openSocket(interfaceName, 0x0003, false);
-        if (tx <= 0 || rx <= 0) {
-            throw new IllegalStateException(interfaceName + " 打开原始 socket 失败: tx=" + tx + " rx=" + rx);
-        }
+        long tx = 0;
+        long rx = 0;
+        long quietRx = 0;
         try {
+            tx = openSocket(interfaceName, 0x0003, false);
+            rx = openSocket(interfaceName, 0x0003, false);
+            // Use an EtherType with no producer for the final timeout assertion.
+            // ETH_P_ALL also sees unrelated runner background traffic on lo.
+            quietRx = openSocket(interfaceName, 0x88B8, false);
+            if (tx <= 0 || rx <= 0 || quietRx <= 0) {
+                throw new IllegalStateException(interfaceName + " 打开原始 socket 失败: tx=" + tx
+                        + " rx=" + rx + " quietRx=" + quietRx);
+            }
             byte[] payload = String.valueOf(System.nanoTime()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
             byte[] frame = ethernetFrame(0x88B5, null, payload);
             System.out.println("RAW_STAGE send");
@@ -226,18 +233,25 @@ public final class RustLinkBridge {
                 System.out.println("PROMISC_REOPEN_REQUIRED");
             }
 
-            int drained = drainLoopbackQueue(rx, 500);
+            int drained = drainLoopbackQueue(quietRx, 500);
             if (drained > 0) {
                 System.out.println("DRAINED_LOOPBACK_FRAMES count=" + drained);
             }
-            byte[] timeout = receiveFrame(rx, 100);
+            byte[] timeout = receiveFrame(quietRx, 100);
             if (timeout != null && timeout.length > 0) {
                 throw new IllegalStateException("排空回环队列后仍收到意外帧: " + timeout.length);
             }
             System.out.println("TIMEOUT_OK");
         } finally {
-            closeSocket(tx);
-            closeSocket(rx);
+            if (tx > 0) {
+                closeSocket(tx);
+            }
+            if (rx > 0) {
+                closeSocket(rx);
+            }
+            if (quietRx > 0) {
+                closeSocket(quietRx);
+            }
         }
         System.out.println("LINK_JNI_SMOKE_OK");
     }
