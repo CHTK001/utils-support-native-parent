@@ -1,4 +1,4 @@
-//! macOS 平台实现（`libproc` + `sysctl` + 少量命令行工具）。
+//! macOS 平台实现（`libproc` + `sysctl` + CoreFoundation/IOKit 直调，**零子进程**）。
 //!
 //! # 契约
 //! 本文件只需实现一个入口：`call(op, args) -> JSON`，返回值必须是
@@ -37,7 +37,7 @@ use crate::PLATFORM;
 
 use std::ffi::CStr;
 use std::io::Error;
-use std::process::{self, Command};
+use std::process;
 use std::ptr;
 
 use serde::Serialize;
@@ -273,72 +273,7 @@ fn read_cstr(buf: &[u8], off: usize, max: usize) -> Option<String> {
 }
 
 // ============================================================================
-// 1. 命令行工具
-// ============================================================================
-
-/// 执行外部命令并要求退出码为 0。
-///
-/// # 参数
-/// * `prog` - 可执行文件绝对路径
-/// * `args` - 参数数组
-///
-/// # 返回值
-/// 标准输出文本；启动失败或非 0 退出时返回错误描述
-fn run_command(prog: &str, args: &[&str]) -> Result<String, String> {
-    let output = run_command_raw(prog, args)?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        let code = match output.status.code() {
-            Some(c) => c.to_string(),
-            None => "被信号终止".to_string(),
-        };
-        Err(format!(
-            "命令 {} 退出码 {}: {}",
-            prog,
-            code,
-            stderr_snippet(&output.stderr)
-        ))
-    }
-}
-
-/// 执行外部命令，只要求能启动，不检查退出码。
-///
-/// `lsof` 这类工具在"无匹配结果"时也返回 1，此时输出为空属于**正常空结果**而非失败，
-/// 因此需要与 [`run_command`] 区分。
-///
-/// # 参数
-/// * `prog` - 可执行文件绝对路径
-/// * `args` - 参数数组
-///
-/// # 返回值
-/// 命令输出；无法启动（不存在/无执行权限）时返回错误描述
-fn run_command_raw(prog: &str, args: &[&str]) -> Result<process::Output, String> {
-    Command::new(prog)
-        .args(args)
-        .output()
-        .map_err(|e| format!("无法执行命令 {}: {}", prog, e))
-}
-
-/// 截取 stderr 首行片段，避免把整屏错误塞进 JSON。
-///
-/// # 参数
-/// * `stderr` - 原始 stderr 字节
-///
-/// # 返回值
-/// 最多 200 字符的首行文本
-fn stderr_snippet(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let first = text.lines().next().unwrap_or("").trim().to_string();
-    if first.chars().count() > 200 {
-        first.chars().take(200).collect::<String>() + "..."
-    } else {
-        first
-    }
-}
-
-// ============================================================================
-// 2. libproc：进程 BSD 信息
+// 1. libproc：进程 BSD 信息
 // ============================================================================
 
 /// `struct proc_bsdinfo`（PROC_PIDTBSDINFO）里本实现关心的字段。
@@ -1498,172 +1433,285 @@ fn op_sensor_list() -> String {
     )
 }
 
-/// 解析容量文本（如 `8 GB` / `16GB`）。
+/// 读 `sysctl` 的 u64 值（`sysctlbyname`）。
 ///
 /// # 参数
-/// * `text` - 容量文本
+/// * `key` - sysctl 名（如 `hw.memsize`）
 ///
 /// # 返回值
-/// 字节数；单位无法识别时返回 `None`
-fn parse_size_bytes(text: &str) -> Option<u64> {
-    let tokens: Vec<&str> = text.trim().split_whitespace().collect();
-    let token = tokens.first()?;
-    let digits: String = token
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let rest: String = token.chars().skip(digits.chars().count()).collect();
-    let unit = if rest.is_empty() {
-        tokens.get(1).map(|s| s.to_ascii_uppercase()).unwrap_or_default()
-    } else {
-        rest.to_ascii_uppercase()
+/// 数值；键不存在或返回长度不是 8 字节时返回 `None`
+fn sysctl_u64_value(key: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(key).ok()?;
+    let mut val: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as libc::size_t;
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c.as_ptr(),
+            &mut val as *mut u64 as *mut libc::c_void,
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
     };
-    let multiplier = if unit.starts_with("TB") {
-        1024.0 * 1024.0 * 1024.0 * 1024.0
-    } else if unit.starts_with("GB") {
-        1024.0 * 1024.0 * 1024.0
-    } else if unit.starts_with("MB") {
-        1024.0 * 1024.0
-    } else if unit.starts_with("KB") {
-        1024.0
-    } else if unit.starts_with('B') {
-        1.0
+    if rc == 0 && len as usize == std::mem::size_of::<u64>() {
+        Some(val)
     } else {
-        0.0
-    };
-    if multiplier <= 0.0 {
-        return None;
+        None
     }
-    let number = digits.parse::<f64>().ok()?;
-    Some((number * multiplier) as u64)
 }
 
-/// 解析频率文本（如 `2667 MHz`）。
+/// `memory.modules`：物理内存条（纯原生，不启 `system_profiler` 子进程）。
 ///
-/// # 参数
-/// * `text` - 频率文本
+/// macOS 没有公开的原生 DIMM/SPD 接口：`system_profiler SPMemoryDataType` 在 Intel 机型上
+/// 经私有 SMBus 读 SPD。彻底去外部命令后只用内核权威值 `sysctl hw.memsize`：
+///
+/// * Apple Silicon（`aarch64`，统一内存、无独立内存条）——返回空列表
+///   （与改造前解析 `system_profiler` 输出的结果一致，属正常结果）；
+/// * Intel（`x86_64`）——拿不到逐槽位/型号/频率/序列号，**不猜测**：返回单条聚合项
+///   （`slot = "Memory"`、`capacity = hw.memsize`，其余字段 `None`），容量仍可用。
 ///
 /// # 返回值
-/// MHz 数值
-fn parse_mhz(text: &str) -> Option<u32> {
-    let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u32>().ok()
+/// [`MemoryModule`] 列表的 JSON 信封；`hw.memsize` 读不到时返回错误信封
+fn op_memory_modules() -> String {
+    let Some(total) = sysctl_u64_value("hw.memsize").filter(|v| *v > 0) else {
+        return err_json("读取 sysctl hw.memsize 失败，无法获取物理内存总量");
+    };
+    if cfg!(target_arch = "aarch64") {
+        return ok_json(Vec::<MemoryModule>::new());
+    }
+    ok_json(vec![MemoryModule {
+        slot: "Memory".to_string(),
+        capacity: total,
+        memory_type: None,
+        speed_mhz: None,
+        manufacturer: None,
+        serial: None,
+    }])
 }
 
-/// 在文本里按分隔符切一次。
+/* ---------- CoreFoundation plist 解析（launchd 作业定义） ---------- */
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFDataCreate(
+        allocator: *const std::ffi::c_void,
+        bytes: *const u8,
+        length: isize,
+    ) -> *const std::ffi::c_void;
+    fn CFPropertyListCreateWithData(
+        allocator: *const std::ffi::c_void,
+        plist_data: *const std::ffi::c_void,
+        options: usize,
+        format: *mut usize,
+        error: *mut *mut std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
+    fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(the_array: *const std::ffi::c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const std::ffi::c_void, idx: isize) -> *const std::ffi::c_void;
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+/// 读取并解析 plist 文件（XML 与二进制 plist 均由 CoreFoundation 解析）。
 ///
 /// # 参数
-/// * `text` - 文本
-/// * `sep` - 分隔字符
+/// * `path` - plist 文件路径
 ///
 /// # 返回值
-/// `(左, 右)`；无分隔符时返回 `None`
-fn split_once_char(text: &str, sep: char) -> Option<(&str, &str)> {
-    text.find(sep)
-        .map(|i| (&text[..i], &text[i + sep.len_utf8()..]))
+/// CF 属性表根对象（retained，调用方负责 `CFRelease`）；读文件失败或格式不认识返回 `None`
+fn plist_read_file(path: &std::path::Path) -> Option<*const std::ffi::c_void> {
+    let bytes = std::fs::read(path).ok()?;
+    unsafe {
+        let data = CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+        if data.is_null() {
+            return None;
+        }
+        // options = kCFPropertyListImmutable(0)；format / error 不需要
+        let plist = CFPropertyListCreateWithData(
+            ptr::null(),
+            data,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        CFRelease(data);
+        if plist.is_null() {
+            None
+        } else {
+            Some(plist)
+        }
+    }
 }
 
-/// 判断某行是否为 `system_profiler` 的分节标题而非内存条插槽标题。
+/// launchd 作业定义 plist 所在目录（高优先级在前，重复 `Label` 先到先得）。
+fn launchd_plist_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join("Library/LaunchAgents"));
+    }
+    for d in [
+        "/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+        "/System/Library/LaunchAgents",
+        "/System/Library/LaunchDaemons",
+    ] {
+        dirs.push(std::path::PathBuf::from(d));
+    }
+    dirs
+}
+
+/// 枚举全部进程的「可执行路径 → pid」（`libproc`：`proc_listpids` + `proc_pidpath`）。
+///
+/// 同一路径出现多个进程时取枚举到的第一个；取不到路径的进程跳过。
+fn process_path_map() -> std::collections::HashMap<String, i32> {
+    const PROC_ALL_PIDS: u32 = 1;
+    let mut map = std::collections::HashMap::new();
+    let pidsz = std::mem::size_of::<i32>();
+    let need = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, ptr::null_mut(), 0) };
+    if need <= 0 {
+        return map;
+    }
+    // 两次调用之间可能有新进程出现，留 64 个余量
+    let cap = (need as usize) / pidsz + 64;
+    let mut buf: Vec<i32> = vec![0; cap];
+    let got = unsafe {
+        libc::proc_listpids(
+            PROC_ALL_PIDS,
+            0,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            (buf.len() * pidsz) as libc::c_int,
+        )
+    };
+    if got <= 0 {
+        return map;
+    }
+    let n = ((got as usize) / pidsz).min(buf.len());
+    for &pid in &buf[..n] {
+        if pid <= 0 {
+            continue;
+        }
+        if let Some(path) = pid_path(pid) {
+            map.entry(path).or_insert(pid);
+        }
+    }
+    map
+}
+
+/// 由解释器启动的作业（Program 指向 shell 等）：其可执行路径会与任意 shell 进程撞路径，
+/// 不做 pid 匹配，避免把无关的 shell 进程当成本作业的运行实例。
+const LAUNCHD_INTERPRETERS: &[&str] = &[
+    "/bin/sh",
+    "/bin/bash",
+    "/bin/zsh",
+    "/bin/csh",
+    "/bin/tcsh",
+    "/bin/ksh",
+    "/usr/bin/python3",
+    "/usr/bin/perl",
+    "/usr/bin/ruby",
+    "/usr/bin/osascript",
+];
+
+/// 把一份 launchd 作业 plist 字典转成一条 [`ServiceInfo`]。
 ///
 /// # 参数
-/// * `name` - 去掉冒号后的标题文本
+/// * `dict` - plist 根对象（应为字典；非字典时各取值函数返回 `None` 而跳过）
+/// * `procs` - 进程路径 → pid 表（用于判定运行态）
 ///
 /// # 返回值
-/// true 表示分节标题（应跳过）
-fn is_memory_section_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "memory" | "memory slots"
-    )
+/// 服务项；plist 没有 `Label` 时返回 `None`
+fn service_info_from_plist(
+    dict: *const std::ffi::c_void,
+    procs: &std::collections::HashMap<String, i32>,
+) -> Option<ServiceInfo> {
+    use crate::perf_macos_iokit::{cf_bool, cf_str, dict_bool, dict_get, dict_str};
+
+    let label = dict_str(dict, "Label")?;
+    // 可执行路径：Program 优先，其次 ProgramArguments[0]（只认绝对路径）
+    let program = dict_str(dict, "Program")
+        .or_else(|| {
+            let arr = dict_get(dict, "ProgramArguments");
+            if arr.is_null() || unsafe { CFGetTypeID(arr) != CFArrayGetTypeID() } {
+                return None;
+            }
+            if unsafe { CFArrayGetCount(arr) } <= 0 {
+                return None;
+            }
+            cf_str(unsafe { CFArrayGetValueAtIndex(arr, 0) })
+        })
+        .map(|p| p.trim().to_string())
+        .filter(|p| p.starts_with('/'));
+
+    let disabled = dict_bool(dict, "Disabled").unwrap_or(false);
+    let run_at_load = dict_bool(dict, "RunAtLoad").unwrap_or(false);
+    // KeepAlive 既可以是 bool，也可以是字典（条件保活）；字典存在即视为常驻
+    let keep_raw = dict_get(dict, "KeepAlive");
+    let keep_alive = !keep_raw.is_null() && cf_bool(keep_raw).unwrap_or(true);
+
+    let start_type = if disabled {
+        "disabled"
+    } else if run_at_load || keep_alive {
+        "auto"
+    } else {
+        "manual"
+    };
+
+    let pid = program
+        .as_deref()
+        .filter(|p| !LAUNCHD_INTERPRETERS.contains(p))
+        .and_then(|p| procs.get(p).copied());
+
+    Some(ServiceInfo {
+        name: label.clone(),
+        display_name: label,
+        state: if pid.is_some() { "running" } else { "stopped" }.to_string(),
+        start_type: start_type.to_string(),
+        account: dict_str(dict, "UserName"),
+        binary_path: program,
+        is_driver: Some(false),
+        pid,
+    })
 }
 
-/// 结束当前内存条块的解析并落盘。
+/// `service.list`：launchd 服务列表（原生枚举，不启 `launchctl` 子进程）。
 ///
-/// # 参数
-/// * `out` - 结果列表
-/// * `header` - 当前插槽名，落盘后置空
-/// * `fields` - 当前块的键值对，落盘后清空
-fn flush_memory_slot(
-    out: &mut Vec<MemoryModule>,
-    header: &mut Option<String>,
-    fields: &mut Vec<(String, String)>,
-) {
-    if let Some(slot) = header.take() {
-        if !fields.is_empty() {
-            let get = |key: &str| -> Option<String> {
-                fields
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.clone())
-            };
-            if let Some(size_text) = get("size") {
-                if let Some(capacity) = parse_size_bytes(&size_text) {
-                    out.push(MemoryModule {
-                        slot,
-                        capacity,
-                        memory_type: get("type"),
-                        speed_mhz: get("speed").as_deref().and_then(parse_mhz),
-                        manufacturer: get("manufacturer"),
-                        serial: get("serial number").or_else(|| get("serial")),
-                    });
+/// launchd 没有公开的枚举 API（`launchctl list` 走私有 XPC 协议）。这里扫描 launchd 的
+/// 作业定义 plist 目录（`~/Library/LaunchAgents`、`/Library/LaunchAgents`、`/Library/LaunchDaemons`、
+/// `/System/Library/LaunchAgents`、`/System/Library/LaunchDaemons`），用 CoreFoundation
+/// `CFPropertyListCreateWithData` 解析（XML/二进制 plist 通吃）取
+/// `Label` / `Program` / `ProgramArguments[0]` / `UserName` / `Disabled` / `RunAtLoad` / `KeepAlive`；
+/// 运行态用 libproc（`proc_listpids` + `proc_pidpath`）把进程可执行路径与作业可执行路径
+/// 精确匹配得到 pid。
+///
+/// 局限（不猜测）：`start_type` 仅按 `Disabled`→`disabled`、`RunAtLoad|KeepAlive`→`auto`、
+/// 其余→`manual` 归类；解释器（`/bin/sh` 等）启动的作业不做进程匹配；无 plist 的匿名作业
+/// （launchd 内部 job）不在列表内。
+///
+/// # 返回值
+/// [`ServiceInfo`] 列表的 JSON 信封
+fn op_service_list() -> String {
+    let procs = process_path_map();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<ServiceInfo> = Vec::new();
+    for dir in launchd_plist_dirs() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut files: Vec<std::path::PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|x| x == "plist").unwrap_or(false))
+            .collect();
+        files.sort();
+        for f in files {
+            let Some(obj) = plist_read_file(&f) else { continue };
+            if let Some(si) = service_info_from_plist(obj, &procs) {
+                if seen.insert(si.name.clone()) {
+                    out.push(si);
                 }
             }
+            unsafe { CFRelease(obj) };
         }
     }
-    fields.clear();
-}
-
-/// 解析 `system_profiler SPMemoryDataType` 的纯文本输出。
-///
-/// # 参数
-/// * `text` - 命令输出
-///
-/// # 返回值
-/// 内存条列表；Apple Silicon 统一内存没有独立内存条时返回空列表（属正常结果）
-fn parse_memory_slots(text: &str) -> Vec<MemoryModule> {
-    let mut out: Vec<MemoryModule> = Vec::new();
-    let mut header: Option<String> = None;
-    let mut fields: Vec<(String, String)> = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        let trimmed = line.trim();
-        if trimmed.ends_with(':') && !trimmed.contains(": ") {
-            let name = trimmed.trim_end_matches(':').trim();
-            if is_memory_section_header(name) {
-                continue;
-            }
-            flush_memory_slot(&mut out, &mut header, &mut fields);
-            header = Some(name.to_string());
-            continue;
-        }
-        if indent >= 6 {
-            if let Some((key, value)) = split_once_char(trimmed, ':') {
-                fields.push((key.trim().to_ascii_lowercase(), value.trim().to_string()));
-            }
-        }
-    }
-    flush_memory_slot(&mut out, &mut header, &mut fields);
-    out
-}
-
-/// `memory.modules`：物理内存条。
-///
-/// # 返回值
-/// [`MemoryModule`] 列表的 JSON 信封
-fn op_memory_modules() -> String {
-    match run_command("/usr/sbin/system_profiler", &["SPMemoryDataType"]) {
-        Ok(text) => ok_json(parse_memory_slots(&text)),
-        Err(e) => err_json(format!(
-            "{}（memory.modules 依赖 system_profiler SPMemoryDataType）",
-            e
-        )),
-    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    ok_json(out)
 }
 
 /// `kernel.modules`：内核扩展列表。
@@ -1687,60 +1735,6 @@ fn op_kernel_modules() -> String {
                 .collect::<Vec<_>>(),
         ),
         Err(e) => err_json(format!("无法列出内核扩展：{}", e)),
-    }
-}
-
-/// 解析 `launchctl list` 输出。
-///
-/// 格式：`PID\tStatus\tLabel`，其中 PID 为 `-` 表示未运行。
-///
-/// # 参数
-/// * `text` - 命令输出
-///
-/// # 返回值
-/// 服务列表
-fn parse_launchctl(text: &str) -> Vec<ServiceInfo> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        if parts[0] == "PID" {
-            continue;
-        }
-        let pid = parts[0].parse::<i32>().ok();
-        let label = parts[2..].join(" ");
-        if label.is_empty() {
-            continue;
-        }
-        out.push(ServiceInfo {
-            name: label.clone(),
-            display_name: label,
-            state: if pid.is_some() {
-                "running".to_string()
-            } else {
-                "stopped".to_string()
-            },
-            // launchd 未在列表输出里给出启动类型/可执行路径，不猜测
-            start_type: "unknown".to_string(),
-            account: None,
-            binary_path: None,
-            is_driver: Some(false),
-            pid,
-        });
-    }
-    out
-}
-
-/// `service.list`：launchd 服务列表。
-///
-/// # 返回值
-/// [`ServiceInfo`] 列表的 JSON 信封
-fn op_service_list() -> String {
-    match run_command("/bin/launchctl", &["list"]) {
-        Ok(text) => ok_json(parse_launchctl(&text)),
-        Err(e) => err_json(format!("{}（service.list 依赖 launchctl list）", e)),
     }
 }
 

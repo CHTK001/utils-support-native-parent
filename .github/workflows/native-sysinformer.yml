@@ -372,8 +372,9 @@ jobs:
 
           # --- 5b) Linux / macOS 平台采集 op 的功能断言 ---
           # 去外部命令改动需在真实 runner 上验证真的能取回数据（不只是编译通过）：
-          #   macOS: kernel.modules(KextManager) / socket.list(libproc) ，
-          #          以及保留命令实现的 memory.modules / service.list 回归检查；
+          #   macOS: kernel.modules(KextManager) / socket.list(libproc) /
+          #          memory.modules(sysctl hw.memsize) / service.list(launchd plist + libproc)，
+          #          全部进程内直调、零子进程；
           #   Linux: service.list(libsystemd sd-bus) —— 覆盖 dlopen + 变参 D-Bus 读取。
           if expect_platform == "macos":
               plat_ops = [
@@ -409,6 +410,58 @@ jobs:
                   failures += 1
                   continue
               print(f"ASSERT ok   {op} -> {len(data)} 条")
+
+          # macOS 两个原生化 op 的契约断言（上面已验 ok=true，这里验数据形状）：
+          #   memory.modules  —— x86_64 返回单条聚合(slot="Memory", capacity=hw.memsize>0)；
+          #                      arm64 统一内存返回空表（system_profiler 同样无内存条）
+          #   service.list    —— launchd 作业 plist 原生枚举：条数够多、每条字段取值合法、
+          #                      至少一条带 binary_path（证明确实解析了 plist 内容）
+          if expect_platform == "macos":
+              mach = os.uname().machine
+              p = lib.sysinformer_call(b"memory.modules", b"{}")
+              raw = ctypes.cast(p, ctypes.c_char_p).value.decode("utf-8", "replace")
+              lib.sysinformer_free_string(p)
+              em = json.loads(raw)
+              md = em.get("data") or []
+              if em.get("ok") is not True:
+                  print(f"::error title=sysinformer-memory.modules::memory.modules ok != true: {em.get('error')}")
+                  print(f"ASSERT FAIL memory.modules ok != true: {em.get('error')}")
+                  failures += 1
+              elif mach == "x86_64":
+                  if len(md) >= 1 and md[0].get("slot") == "Memory" and (md[0].get("capacity") or 0) > 0:
+                      print(f"ASSERT ok   memory.modules(x86_64 聚合) slot={md[0].get('slot')} capacity={md[0].get('capacity')}")
+                  else:
+                      print(f"::error title=sysinformer-memory.modules::x86_64 聚合条目缺失/无效: {repr(md[:2])[:200]}")
+                      print(f"ASSERT FAIL memory.modules x86_64 聚合条目无效: {repr(md[:2])[:200]}")
+                      failures += 1
+              else:
+                  if len(md) == 0:
+                      print("ASSERT ok   memory.modules(arm64 统一内存) 返回空表")
+                  else:
+                      print(f"::error title=sysinformer-memory.modules::arm64 应返回空表，实际 {len(md)} 条")
+                      print(f"ASSERT FAIL memory.modules arm64 应返回空表，实际 {len(md)} 条")
+                      failures += 1
+
+              p = lib.sysinformer_call(b"service.list", b"{}")
+              raw = ctypes.cast(p, ctypes.c_char_p).value.decode("utf-8", "replace")
+              lib.sysinformer_free_string(p)
+              es = json.loads(raw)
+              sd = es.get("data") or []
+              with_bin = [x for x in sd if x.get("binary_path")]
+              running = [x for x in sd if x.get("state") == "running" and x.get("pid")]
+              bad_start = [x for x in sd if x.get("start_type") not in ("auto", "manual", "disabled")]
+              bad_state = [x for x in sd if (x.get("state") == "running") != bool(x.get("pid"))]
+              if (es.get("ok") is True and len(sd) >= 20 and len(with_bin) >= 1
+                      and not bad_start and not bad_state
+                      and any(str(x.get("name", "")).startswith("com.apple.") for x in sd)):
+                  print(f"ASSERT ok   service.list(launchd plist 原生) n={len(sd)} with_binary={len(with_bin)} running={len(running)}")
+                  if running:
+                      print(f"       service.list 运行样例 name={running[0].get('name')} pid={running[0].get('pid')} binary={running[0].get('binary_path')} start={running[0].get('start_type')}")
+              else:
+                  msg = f"n={len(sd)} with_binary={len(with_bin)} bad_start={len(bad_start)} bad_state={len(bad_state)}"
+                  print(f"::error title=sysinformer-service.list::service.list 形状不合契约: {msg}")
+                  print(f"ASSERT FAIL service.list 形状不合契约: {msg}")
+                  failures += 1
 
           # --- 6) perf.snapshot（主机性能扩展快照，四平台同一套 JSON 契约）---
           # 在 Windows / Linux / macOS(Intel + ARM) 四个真实 runner 上运行各自的
