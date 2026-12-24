@@ -58,8 +58,8 @@
 
 ## 6. 任务：未完成
 
-- Linux x86_64 raw smoke 在 run `51582938794` 的 root/CAP_NET_RAW 步骤于 batch/PPS 前失败，公开 annotation 仅暴露 `errno=34`；GitHub job log 需要仓库 admin 权限，当前凭据无法读取，因此没有据此猜测修改 Linux 收发协议。
-- macOS BPF runtime 在 run `51582938794` 失败并公开 `errno=22`；Darwin `BIOCSETIF=0x8020426c` 编码的参数大小为 32 字节，`IfReq` 已按 16 字节名称 + 16 字节 union 修正。独立 neighbor smoke 原先把 `isSupported()==true` 判为失败，也已移除该过时断言。
+- Linux x86_64 raw smoke 在 run `51590601297` 已通过自定义帧、VLAN、batch 和混杂模式，失败点是 smoke 收尾时把回环队列中残留的 34 字节帧误判为异常；native 收发链路没有在该步骤失败，现改为有限时间排空回环队列后再断言超时。
+- macOS BPF runtime 在 run `51590601297` 公开 `RAW_STAGE send` 后 `errno=22`；XNU BPF 文档明确要求 `read()` buffer 必须等于 `BIOCSBLEN/BIOCGBLEN` 返回值。`Handle` 现保存 ioctl 回写的 `buffer_len`，读取时使用该固定大小；`IfReq` 仍按 32 字节 Darwin ABI 布局。
 - Windows x86_64 build/Npcap job 与 Linux aarch64、Darwin cross builds 在 run `51582938794` 成功；Linux raw、macOS BPF runtime、Java compile 仍待下一轮复验，PPS ABBA 与 native artifact backfill 尚未形成通过证据。
 - 当前待推送 worktree：`D:\ch\project\temp\native-link-push-final-20261224`；已推送基线 `8bc4984`，本轮新增 neighbor smoke 修复与阶段诊断输出尚未提交。
 

@@ -21,6 +21,7 @@ struct IfReq {
 struct Handle {
     fd: c_int,
     protocol: u16,
+    buffer_len: usize,
     pending: std::sync::Mutex<Pending>,
 }
 
@@ -66,6 +67,7 @@ pub fn open(interface: &str, protocol: u16, promiscuous: bool) -> Result<i64, St
     Ok(Box::into_raw(Box::new(Handle {
         fd,
         protocol,
+        buffer_len: buffer_len as usize,
         pending: std::sync::Mutex::new(Pending { bytes: Vec::new(), offset: 0 }),
     })) as i64)
 }
@@ -137,7 +139,9 @@ unsafe fn receive_pending(handle: &Handle, pending: &mut Pending, target: *mut u
             if ready == 0 { return Ok(0); }
             break;
         }
-        pending.bytes.resize(1 << 20, 0);
+        // Darwin requires read(2)'s buffer to be exactly BIOCGBLEN/BIOCSBLEN bytes.
+        // Passing a larger buffer returns EINVAL even though the pointer is valid.
+        pending.bytes.resize(handle.buffer_len, 0);
         let read = libc::read(handle.fd, pending.bytes.as_mut_ptr() as *mut c_void, pending.bytes.len());
         if read < 0 {
             pending.bytes.clear();

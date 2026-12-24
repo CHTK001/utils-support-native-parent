@@ -226,13 +226,13 @@ public final class RustLinkBridge {
                 System.out.println("PROMISC_REOPEN_REQUIRED");
             }
 
+            int drained = drainLoopbackQueue(rx, 500);
+            if (drained > 0) {
+                System.out.println("DRAINED_LOOPBACK_FRAMES count=" + drained);
+            }
             byte[] timeout = receiveFrame(rx, 100);
             if (timeout != null && timeout.length > 0) {
-                // 发送后的回环副本应已在上一轮被 receiveMatching 消费，这里允许极小的竞态重试
-                byte[] again = receiveFrame(rx, 100);
-                if (again != null && again.length > 0) {
-                    throw new IllegalStateException("超时窗口仍收到意外帧: " + again.length);
-                }
+                throw new IllegalStateException("排空回环队列后仍收到意外帧: " + timeout.length);
             }
             System.out.println("TIMEOUT_OK");
         } finally {
@@ -273,6 +273,19 @@ public final class RustLinkBridge {
             System.out.println("RECV_CANDIDATE len=" + frame.length);
         }
         return null;
+    }
+
+    private static int drainLoopbackQueue(long handle, long drainMillis) throws IOException {
+        long deadline = System.nanoTime() + drainMillis * 1_000_000L;
+        int drained = 0;
+        while (System.nanoTime() < deadline) {
+            byte[] frame = receiveFrame(handle, 25);
+            if (frame == null || frame.length == 0) {
+                break;
+            }
+            drained++;
+        }
+        return drained;
     }
 
     private static void batchLoopback(long tx, String interfaceName) throws IOException {
