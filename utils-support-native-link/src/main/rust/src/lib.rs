@@ -1007,7 +1007,7 @@ mod linux {
                     continue;
                 }
                 let outer_tpid = if vlan && packet_status & TP_STATUS_VLAN_TPID_VALID != 0 {
-                    u16::from_ne_bytes(unsafe { *(packet.add(36) as *const [u8; 2]) })
+                    u16::from_ne_bytes(unsafe { *(packet.add(30) as *const [u8; 2]) })
                 } else { 0x8100 };
                 let ether = if vlan {
                     outer_tpid
@@ -1025,7 +1025,7 @@ mod linux {
                             std::ptr::copy(target.add(12), target.add(16), snap_len - 12);
                             std::ptr::write(target.add(12), (outer_tpid >> 8) as u8);
                             std::ptr::write(target.add(13), outer_tpid as u8);
-                            let tci = u16::from_ne_bytes(*(packet.add(32) as *const [u8; 2]));
+                            let tci = u16::from_ne_bytes(*(packet.add(28) as *const [u8; 2]));
                             std::ptr::write(target.add(14), (tci >> 8) as u8);
                             std::ptr::write(target.add(15), tci as u8);
                         }
