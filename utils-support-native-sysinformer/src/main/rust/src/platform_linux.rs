@@ -1510,7 +1510,9 @@ impl SystemdBus {
 fn read_units(lib: &SystemdBus, reply: *mut c_void) -> Result<Vec<(String, String, String)>, String> {
     let mut out = Vec::new();
     let container = cstr_lit("(ssssssouso)")?;
-    let fields = cstr_lit("ssssssouso")?;
+    // 注意：数组内每个元素是 struct，read 签名必须带括号（与 systemctl 源码 `sd_bus_message_read(reply, "(ss)", ...)` 一致）；
+    // 写成不带括号的 "ssssssouso" 会在第二项处读空，sd-bus 返回 -ENXIO（实测）。
+    let fields = cstr_lit("(ssssssouso)")?;
     unsafe {
         let r = (lib.enter_container)(reply, b'a' as c_char, container.as_ptr());
         if r < 0 {
@@ -1564,7 +1566,7 @@ fn read_units(lib: &SystemdBus, reply: *mut c_void) -> Result<Vec<(String, Strin
 fn read_unit_files(lib: &SystemdBus, reply: *mut c_void) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let container = cstr_lit("(ss)")?;
-    let fields = cstr_lit("ss")?;
+    let fields = cstr_lit("(ss)")?;
     unsafe {
         let r = (lib.enter_container)(reply, b'a' as c_char, container.as_ptr());
         if r < 0 {
