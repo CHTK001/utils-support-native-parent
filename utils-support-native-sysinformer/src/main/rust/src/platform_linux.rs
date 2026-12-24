@@ -33,7 +33,9 @@
 //! 不假设某个文件一定存在或有第 N 个字段。
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
+use std::ptr;
 
 use once_cell::sync::Lazy;
 
@@ -1355,112 +1357,343 @@ fn kernel_modules() -> Result<Vec<KernelModuleInfo>, String> {
     Ok(out)
 }
 
-/// 执行一次 systemctl 子命令并返回 stdout。
-///
-/// # 参数
-/// * `args` - 传给 systemctl 的参数
-///
-/// # 返回值
-/// 成功为 stdout；调用失败或退出码非 0 为中文原因
-fn run_systemctl(args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("systemctl")
-        .args(args)
-        .output()
-        .map_err(|e| format!("调用 systemctl 失败: {}", e))?;
-    if !out.status.success() {
-        return Err(format!(
-            "systemctl {:?} 退出码 {:?}: {}",
-            args,
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+/// `struct sd_bus_error`（`src/systemd/sd-bus.h`）。
+#[repr(C)]
+struct SdBusError {
+    name: *const c_char,
+    message: *const c_char,
+    need_free: c_int,
+}
+
+/// `int sd_bus_open_system(sd_bus **ret)`
+type FnSdBusOpenSystem = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+/// `int sd_bus_call_method(sd_bus*, const char*, const char*, const char*, const char*, sd_bus_error*, sd_bus_message**, const char*, ...)`
+type FnSdBusCallMethod = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *mut SdBusError,
+    *mut *mut c_void,
+    *const c_char,
+    ...
+) -> c_int;
+/// `int sd_bus_message_enter_container(sd_bus_message*, char, const char*)`
+type FnSdBusEnterContainer = unsafe extern "C" fn(*mut c_void, c_char, *const c_char) -> c_int;
+/// `int sd_bus_message_read(sd_bus_message*, const char*, ...)`
+type FnSdBusMessageRead = unsafe extern "C" fn(*mut c_void, *const c_char, ...) -> c_int;
+/// `int sd_bus_message_exit_container(sd_bus_message*)`
+type FnSdBusExitContainer = unsafe extern "C" fn(*mut c_void) -> c_int;
+/// `sd_bus_message *sd_bus_message_unref(sd_bus_message*)`
+type FnSdBusMessageUnref = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+/// `sd_bus *sd_bus_flush_close_unref(sd_bus*)`
+type FnSdBusFlushCloseUnref = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+/// `void sd_bus_error_free(sd_bus_error*)`
+type FnSdBusErrorFree = unsafe extern "C" fn(*mut SdBusError);
+
+/// `libsystemd.so.0` 的 sd-bus 符号表（`dlopen` 纯动态库调用，不起子进程）。
+struct SystemdBus {
+    open_system: FnSdBusOpenSystem,
+    call_method: FnSdBusCallMethod,
+    enter_container: FnSdBusEnterContainer,
+    read: FnSdBusMessageRead,
+    exit_container: FnSdBusExitContainer,
+    message_unref: FnSdBusMessageUnref,
+    flush_close_unref: FnSdBusFlushCloseUnref,
+    error_free: FnSdBusErrorFree,
+}
+
+/// 静态字符串转 `CString`。
+fn cstr_lit(s: &str) -> Result<CString, String> {
+    CString::new(s).map_err(|_| format!("内部错误：字符串含 NUL: {}", s))
+}
+
+/// C 字符串指针转 `String`（NULL 返回 `None`）。
+fn cstr_opt(p: *const c_char) -> Option<String> {
+    if p.is_null() {
+        return None;
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    // SAFETY: sd-bus 返回的 *const c_char 在其消息存活期内有效，调用方在使用期间持有消息。
+    Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
+/// `dlopen("libsystemd.so.0")` 并解析 sd-bus 所需符号。
+///
+/// 句柄有意不 `dlclose`：函数指针在本进程生命周期内持续有效。
+fn load_systemd_bus() -> Result<SystemdBus, String> {
+    let name = cstr_lit("libsystemd.so.0")?;
+    // SAFETY: dlopen 为普通动态库加载调用。
+    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) };
+    if handle.is_null() {
+        let why = unsafe {
+            let e = libc::dlerror();
+            if e.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(e).to_string_lossy().into_owned()
+            }
+        };
+        return Err(format!("无法加载 libsystemd.so.0（{}）", why));
+    }
+    let sym = |n: &str| -> Result<*mut c_void, String> {
+        let c = cstr_lit(n)?;
+        // SAFETY: handle 来自上面的 dlopen，c 以 NUL 结尾。
+        let p = unsafe { libc::dlsym(handle, c.as_ptr()) };
+        if p.is_null() {
+            Err(format!("libsystemd.so.0 缺少符号 {}", n))
+        } else {
+            Ok(p)
+        }
+    };
+    // SAFETY: dlsym 返回的函数指针与目标签名一致（sd-bus 公开 ABI）。
+    Ok(SystemdBus {
+        open_system: unsafe { std::mem::transmute(sym("sd_bus_open_system")?) },
+        call_method: unsafe { std::mem::transmute(sym("sd_bus_call_method")?) },
+        enter_container: unsafe { std::mem::transmute(sym("sd_bus_message_enter_container")?) },
+        read: unsafe { std::mem::transmute(sym("sd_bus_message_read")?) },
+        exit_container: unsafe { std::mem::transmute(sym("sd_bus_message_exit_container")?) },
+        message_unref: unsafe { std::mem::transmute(sym("sd_bus_message_unref")?) },
+        flush_close_unref: unsafe { std::mem::transmute(sym("sd_bus_flush_close_unref")?) },
+        error_free: unsafe { std::mem::transmute(sym("sd_bus_error_free")?) },
+    })
+}
+
+impl SystemdBus {
+    /// 调用 `org.freedesktop.systemd1.Manager` 上的无参方法，返回 reply 消息。
+    ///
+    /// 调用方负责对返回的消息指针调用 `message_unref`。
+    ///
+    /// # 参数
+    /// * `bus` - 有效的 `sd_bus*`
+    /// * `method` - Manager 接口上的方法名（如 `ListUnits`）
+    ///
+    /// # 返回值
+    /// 成功为 reply 消息指针；D-Bus 错误时返回带错误名/描述的中文原因
+    unsafe fn call_manager(&self, bus: *mut c_void, method: &str) -> Result<*mut c_void, String> {
+        let dest = cstr_lit("org.freedesktop.systemd1")?;
+        let path = cstr_lit("/org/freedesktop/systemd1")?;
+        let iface = cstr_lit("org.freedesktop.systemd1.Manager")?;
+        let member = cstr_lit(method)?;
+        let mut err: SdBusError = std::mem::zeroed();
+        let mut reply: *mut c_void = ptr::null_mut();
+        let rc = (self.call_method)(
+            bus,
+            dest.as_ptr(),
+            path.as_ptr(),
+            iface.as_ptr(),
+            member.as_ptr(),
+            &mut err,
+            &mut reply,
+            ptr::null::<c_char>(),
+        );
+        if rc < 0 {
+            let ename = cstr_opt(err.name).unwrap_or_else(|| "unknown".to_string());
+            let emsg = cstr_opt(err.message).unwrap_or_else(|| "无错误描述".to_string());
+            (self.error_free)(&mut err);
+            return Err(format!(
+                "systemd D-Bus {} 调用失败: {}: {} (rc={})",
+                method, ename, emsg, rc
+            ));
+        }
+        (self.error_free)(&mut err);
+        if reply.is_null() {
+            return Err(format!("systemd D-Bus {} 未返回消息", method));
+        }
+        Ok(reply)
+    }
+}
+
+/// 读取 `ListUnits` 返回的 `a(ssssssouso)`。
+///
+/// 取 `(name, description, active_state)` 三项（其余字段跳过不读入结构）。
+fn read_units(lib: &SystemdBus, reply: *mut c_void) -> Result<Vec<(String, String, String)>, String> {
+    let mut out = Vec::new();
+    let container = cstr_lit("(ssssssouso)")?;
+    let fields = cstr_lit("ssssssouso")?;
+    unsafe {
+        let r = (lib.enter_container)(reply, b'a' as c_char, container.as_ptr());
+        if r < 0 {
+            return Err(format!("sd_bus_message_enter_container(ListUnits) 失败 rc={}", r));
+        }
+        if r > 0 {
+            loop {
+                let mut name: *const c_char = ptr::null();
+                let mut desc: *const c_char = ptr::null();
+                let mut load_state: *const c_char = ptr::null();
+                let mut active_state: *const c_char = ptr::null();
+                let mut sub_state: *const c_char = ptr::null();
+                let mut following: *const c_char = ptr::null();
+                let mut unit_path: *const c_char = ptr::null();
+                let mut job_id: u32 = 0;
+                let mut job_type: *const c_char = ptr::null();
+                let mut job_path: *const c_char = ptr::null();
+                let r = (lib.read)(
+                    reply,
+                    fields.as_ptr(),
+                    &mut name as *mut *const c_char,
+                    &mut desc as *mut *const c_char,
+                    &mut load_state as *mut *const c_char,
+                    &mut active_state as *mut *const c_char,
+                    &mut sub_state as *mut *const c_char,
+                    &mut following as *mut *const c_char,
+                    &mut unit_path as *mut *const c_char,
+                    &mut job_id as *mut u32,
+                    &mut job_type as *mut *const c_char,
+                    &mut job_path as *mut *const c_char,
+                );
+                if r < 0 {
+                    return Err(format!("sd_bus_message_read(ListUnits) 失败 rc={}", r));
+                }
+                if r == 0 {
+                    break;
+                }
+                out.push((
+                    cstr_opt(name).unwrap_or_default(),
+                    cstr_opt(desc).unwrap_or_default(),
+                    cstr_opt(active_state).unwrap_or_default(),
+                ));
+            }
+            (lib.exit_container)(reply);
+        }
+    }
+    Ok(out)
+}
+
+/// 读取 `ListUnitFiles` 返回的 `a(ss)`：`(unit 文件路径, enablement 状态)`。
+fn read_unit_files(lib: &SystemdBus, reply: *mut c_void) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    let container = cstr_lit("(ss)")?;
+    let fields = cstr_lit("ss")?;
+    unsafe {
+        let r = (lib.enter_container)(reply, b'a' as c_char, container.as_ptr());
+        if r < 0 {
+            return Err(format!("sd_bus_message_enter_container(ListUnitFiles) 失败 rc={}", r));
+        }
+        if r > 0 {
+            loop {
+                let mut path: *const c_char = ptr::null();
+                let mut state: *const c_char = ptr::null();
+                let r = (lib.read)(
+                    reply,
+                    fields.as_ptr(),
+                    &mut path as *mut *const c_char,
+                    &mut state as *mut *const c_char,
+                );
+                if r < 0 {
+                    return Err(format!("sd_bus_message_read(ListUnitFiles) 失败 rc={}", r));
+                }
+                if r == 0 {
+                    break;
+                }
+                out.push((
+                    cstr_opt(path).unwrap_or_default(),
+                    cstr_opt(state).unwrap_or_default(),
+                ));
+            }
+            (lib.exit_container)(reply);
+        }
+    }
+    Ok(out)
 }
 
 /// 列出 systemd 服务；非 systemd 环境返回不支持。
 ///
+/// 走 `libsystemd` 的 sd-bus（`dlopen` 动态加载），取代 `systemctl` 子进程：
+/// * `ListUnitFiles()` → `a(ss)`：单元文件路径 + enablement 状态；
+/// * `ListUnits()` → `a(ssssssouso)`：name / description / active_state 等。
+///
 /// # 返回值
-/// 成功为服务列表；非 systemd 或 systemctl 调用失败为中文原因
+/// 成功为服务列表；非 systemd 或 D-Bus 调用失败为中文原因
 fn services() -> Result<Vec<ServiceInfo>, String> {
     if !Path::new("/run/systemd/system").exists() {
         return Err(unsupported("service.list（当前不是 systemd 环境，未找到 /run/systemd/system）", PLATFORM));
     }
-    let unit_files = run_systemctl(&[
-        "list-unit-files",
-        "--type=service",
-        "--no-pager",
-        "--no-legend",
-        "--plain",
-    ])?;
-    let units = run_systemctl(&[
-        "list-units",
-        "--type=service",
-        "--all",
-        "--no-pager",
-        "--no-legend",
-        "--plain",
-    ])?;
-    let mut map: HashMap<String, ServiceInfo> = HashMap::new();
-    for line in unit_files.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 2 || !f[0].ends_with(".service") {
-            continue;
-        }
-        let start_type = match f[1] {
-            "enabled" | "enabled-runtime" => "auto",
-            "disabled" | "masked" | "masked-runtime" => "disabled",
-            "static" | "alias" | "indirect" | "generated" | "transient" => "manual",
-            _ => "unknown",
+    let lib = load_systemd_bus()?;
+    let mut bus: *mut c_void = ptr::null_mut();
+    // SAFETY: open_system 由 libsystemd 提供，输出参数为栈上的有效指针。
+    let rc = unsafe { (lib.open_system)(&mut bus) };
+    if rc < 0 || bus.is_null() {
+        return Err(format!(
+            "sd_bus_open_system 失败（rc={}），无法连接系统 D-Bus",
+            rc
+        ));
+    }
+    let result = (|| -> Result<Vec<ServiceInfo>, String> {
+        // SAFETY: bus 有效且在本闭包结束前不会被释放；reply 用后即 unref。
+        let files = unsafe {
+            let reply = lib.call_manager(bus, "ListUnitFiles")?;
+            let parsed = read_unit_files(&lib, reply);
+            (lib.message_unref)(reply);
+            parsed?
         };
-        let unit = f[0].to_string();
-        map.insert(
-            unit.clone(),
-            ServiceInfo {
+        // SAFETY: 同上。
+        let units = unsafe {
+            let reply = lib.call_manager(bus, "ListUnits")?;
+            let parsed = read_units(&lib, reply);
+            (lib.message_unref)(reply);
+            parsed?
+        };
+        let mut map: HashMap<String, ServiceInfo> = HashMap::new();
+        for (path, state) in files {
+            let unit = path.rsplit('/').next().unwrap_or("").to_string();
+            if !unit.ends_with(".service") {
+                continue;
+            }
+            let start_type = match state.as_str() {
+                "enabled" | "enabled-runtime" => "auto",
+                "disabled" | "masked" | "masked-runtime" => "disabled",
+                "static" | "alias" | "indirect" | "generated" | "transient" => "manual",
+                _ => "unknown",
+            };
+            map.insert(
+                unit.clone(),
+                ServiceInfo {
+                    name: unit.clone(),
+                    display_name: unit,
+                    state: "unknown".to_string(),
+                    start_type: start_type.to_string(),
+                    account: None,
+                    binary_path: None,
+                    is_driver: None,
+                    pid: None,
+                },
+            );
+        }
+        for (name, desc, active) in units {
+            if !name.ends_with(".service") {
+                continue;
+            }
+            let state = if active == "active" {
+                "running"
+            } else if active == "inactive" || active == "failed" {
+                "stopped"
+            } else {
+                "unknown"
+            };
+            let unit = name.clone();
+            let entry = map.entry(name).or_insert_with(|| ServiceInfo {
                 name: unit.clone(),
-                display_name: unit,
+                display_name: unit.clone(),
                 state: "unknown".to_string(),
-                start_type: start_type.to_string(),
+                start_type: "unknown".to_string(),
                 account: None,
                 binary_path: None,
                 is_driver: None,
                 pid: None,
-            },
-        );
-    }
-    for line in units.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 4 || !f[0].ends_with(".service") {
-            continue;
+            });
+            entry.state = state.to_string();
+            if !desc.is_empty() {
+                entry.display_name = desc;
+            }
         }
-        let active = f[2];
-        let state = if active == "active" {
-            "running"
-        } else if active == "inactive" || active == "failed" {
-            "stopped"
-        } else {
-            "unknown"
-        };
-        let desc = f[4..].join(" ");
-        let unit = f[0].to_string();
-        let entry = map.entry(unit.clone()).or_insert_with(|| ServiceInfo {
-            name: unit.clone(),
-            display_name: unit,
-            state: "unknown".to_string(),
-            start_type: "unknown".to_string(),
-            account: None,
-            binary_path: None,
-            is_driver: None,
-            pid: None,
-        });
-        entry.state = state.to_string();
-        if !desc.is_empty() {
-            entry.display_name = desc;
-        }
-    }
-    let mut out: Vec<ServiceInfo> = map.into_values().collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
+        let mut out: Vec<ServiceInfo> = map.into_values().collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    })();
+    // SAFETY: bus 由 open_system 创建，flush_close_unref 负责刷新并关闭连接。
+    unsafe { (lib.flush_close_unref)(bus) };
+    result
 }
 
 // ============================================================================

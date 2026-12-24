@@ -45,6 +45,8 @@ extern "C" {
     fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
     fn CFStringGetCString(the_string: CFTypeRef, buffer: *mut c_char, buffer_size: CFIndex, encoding: u32) -> u8;
     fn CFDictionaryGetValue(the_dict: CFTypeRef, key: *const c_void) -> CFTypeRef;
+    fn CFDictionaryGetCount(the_dict: CFTypeRef) -> CFIndex;
+    fn CFDictionaryGetKeysAndValues(the_dict: CFTypeRef, keys: *mut CFTypeRef, values: *mut CFTypeRef);
     fn CFNumberGetValue(number: CFTypeRef, the_type: CFIndex, value_ptr: *mut c_void) -> u8;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
     fn CFURLCopyFileSystemPath(an_url: CFTypeRef, path_style: CFIndex) -> CFTypeRef;
@@ -260,6 +262,28 @@ pub(crate) fn dict_f64(dict: CFTypeRef, key: &str) -> Option<f64> {
 
 pub(crate) fn dict_bool(dict: CFTypeRef, key: &str) -> Option<bool> {
     cf_bool(dict_get(dict, key))
+}
+
+/// 枚举字典的全部 `(key, value)` 借用对（不转移所有权，dict 非字典或为空返回空表）。
+///
+/// 用于 `KextManagerCopyLoadedKextInfo` 这类“以 bundle id 为键”的字典遍历。
+pub(crate) fn dict_entries(dict: CFTypeRef) -> Vec<(CFTypeRef, CFTypeRef)> {
+    if dict.is_null() {
+        return Vec::new();
+    }
+    unsafe {
+        if CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+            return Vec::new();
+        }
+        let n = CFDictionaryGetCount(dict);
+        if n <= 0 {
+            return Vec::new();
+        }
+        let mut keys: Vec<CFTypeRef> = vec![ptr::null(); n as usize];
+        let mut vals: Vec<CFTypeRef> = vec![ptr::null(); n as usize];
+        CFDictionaryGetKeysAndValues(dict, keys.as_mut_ptr(), vals.as_mut_ptr());
+        keys.into_iter().zip(vals.into_iter()).collect()
+    }
 }
 
 /* ==================== IOKit 对象封装 ==================== */
@@ -907,4 +931,79 @@ pub(crate) fn batteries() -> Vec<BatteryInfo> {
 
 fn dict_i64_signed(dict: CFTypeRef, key: &str) -> Option<i64> {
     cf_i64(dict_get(dict, key))
+}
+
+/* ==================== 内核扩展（KextManager） ==================== */
+
+/// 已加载内核扩展的原始信息（来自 IOKit `KextManagerCopyLoadedKextInfo`）。
+pub(crate) struct LoadedKext {
+    /// bundle id（`CFBundleIdentifier`，缺省时取字典键）。
+    pub(crate) identifier: String,
+    /// `OSBundlePath`（内核里存的路径提示，不保证仍存在）。
+    pub(crate) path: Option<String>,
+    /// `OSBundleLoadAddress`：内核基址。
+    pub(crate) base_address: Option<u64>,
+    /// `OSBundleLoadSize`：加载大小（字节）。
+    pub(crate) size: Option<u64>,
+}
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    /// `<IOKit/kext/KextManager.h>`：读取已加载 kext 信息。
+    ///
+    /// 两个参数传 `NULL` 表示“全部 kext / 全部键”；返回的字典以 bundle id 为键，
+    /// 值为该 kext 的信息字典，调用方持有所有权（`CFRelease`）。
+    fn KextManagerCopyLoadedKextInfo(
+        kext_identifiers: CFTypeRef,
+        info_keys: CFTypeRef,
+    ) -> CFTypeRef;
+}
+
+/// CFNumber 按位当 u64 取（内核地址 > i64::MAX 时 `cf_i64` 会因负值被过滤）。
+fn cf_u64_bits(v: CFTypeRef) -> Option<u64> {
+    if v.is_null() {
+        return None;
+    }
+    unsafe {
+        if CFGetTypeID(v) == CFNumberGetTypeID() {
+            let mut x: i64 = 0;
+            if CFNumberGetValue(v, SINT64, &mut x as *mut i64 as *mut c_void) != 0 {
+                return Some(x as u64);
+            }
+        }
+    }
+    cf_i64(v).map(|x| x as u64)
+}
+
+/// 原生枚举当前已加载的内核扩展（等价 `kmutil showloaded` / `kextstat`）。
+///
+/// 数据源为 IOKit `KextManagerCopyLoadedKextInfo(NULL, NULL)`，属公开 API；
+/// 返回字典以 bundle id 为键，值为信息字典（`CFBundleIdentifier` /
+/// `OSBundlePath` / `OSBundleLoadAddress` / `OSBundleLoadSize`）。
+///
+/// # 返回值
+/// 成功返回 `Ok(kext 列表)`；CF 调用返回空时返回错误描述。
+pub(crate) fn loaded_kexts() -> Result<Vec<LoadedKext>, String> {
+    let raw = unsafe { KextManagerCopyLoadedKextInfo(ptr::null(), ptr::null()) };
+    let dict = Cf::new(raw).ok_or_else(|| {
+        format!(
+            "KextManagerCopyLoadedKextInfo 返回空（{}）",
+            std::io::Error::last_os_error()
+        )
+    })?;
+    let mut out = Vec::new();
+    for (k, v) in dict_entries(dict.p()) {
+        if v.is_null() {
+            continue;
+        }
+        let identifier = dict_str(v, "CFBundleIdentifier").or_else(|| cf_str(k));
+        let Some(identifier) = identifier else { continue };
+        out.push(LoadedKext {
+            identifier,
+            path: dict_str(v, "OSBundlePath"),
+            base_address: cf_u64_bits(dict_get(v, "OSBundleLoadAddress")),
+            size: cf_u64_bits(dict_get(v, "OSBundleLoadSize")),
+        });
+    }
+    Ok(out)
 }

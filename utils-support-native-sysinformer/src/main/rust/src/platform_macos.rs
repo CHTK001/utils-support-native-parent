@@ -1666,81 +1666,28 @@ fn op_memory_modules() -> String {
     }
 }
 
-/// 解析 `kmutil showloaded` / `kextstat` 的单行。
-///
-/// 列含义：`Index Refs Address Size Wired Name (Version) <Linked Against>`。
-///
-/// # 参数
-/// * `line` - 一行输出
-///
-/// # 返回值
-/// 内核模块信息；非数据行返回 `None`
-fn parse_kext_line(line: &str) -> Option<KernelModuleInfo> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 6 {
-        return None;
-    }
-    if parts[0].parse::<u32>().is_err() {
-        return None;
-    }
-    let address = parts[2]
-        .strip_prefix("0x")
-        .and_then(|s| u64::from_str_radix(s, 16).ok());
-    let size = parts[3]
-        .strip_prefix("0x")
-        .and_then(|s| u64::from_str_radix(s, 16).ok());
-    let name = parts[5].to_string();
-    if name.is_empty() {
-        return None;
-    }
-    Some(KernelModuleInfo {
-        name,
-        path: None,
-        base_address: address.map(|v| format!("0x{:x}", v)),
-        size,
-    })
-}
-
-/// 从 `kmutil showloaded` 或 `kextstat` 输出里抽取模块列表。
-///
-/// # 参数
-/// * `text` - 命令输出
-///
-/// # 返回值
-/// 内核模块列表
-fn parse_kernel_modules(text: &str) -> Vec<KernelModuleInfo> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if let Some(m) = parse_kext_line(line) {
-            out.push(m);
-        }
-    }
-    out
-}
-
 /// `kernel.modules`：内核扩展列表。
 ///
-/// macOS 11+ 已移除/限制 `kextstat`，优先用 `kmutil showloaded`。
+/// 走 IOKit `KextManagerCopyLoadedKextInfo`（公开 API，见 `<IOKit/kext/KextManager.h>`），
+/// 取代 `kmutil showloaded` / `kextstat` 子进程；返回字典以 bundle id 为键，
+/// 每项信息字典给出 `OSBundlePath` / `OSBundleLoadAddress` / `OSBundleLoadSize`。
 ///
 /// # 返回值
 /// [`KernelModuleInfo`] 列表的 JSON 信封
 fn op_kernel_modules() -> String {
-    if let Ok(text) = run_command("/usr/bin/kmutil", &["showloaded"]) {
-        let modules = parse_kernel_modules(&text);
-        if !modules.is_empty() {
-            return ok_json(modules);
-        }
+    match crate::perf_macos_iokit::loaded_kexts() {
+        Ok(list) => ok_json(
+            list.into_iter()
+                .map(|k| KernelModuleInfo {
+                    name: k.identifier,
+                    path: k.path,
+                    base_address: k.base_address.map(|v| format!("0x{:x}", v)),
+                    size: k.size,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Err(e) => err_json(format!("无法列出内核扩展：{}", e)),
     }
-    if let Ok(text) = run_command("/usr/sbin/kextstat", &[]) {
-        let modules = parse_kernel_modules(&text);
-        if !modules.is_empty() {
-            return ok_json(modules);
-        }
-    }
-    err_json(
-        "无法列出内核扩展：kmutil showloaded 与 kextstat 均无可用输出\
-         （macOS 11+ 已限制 kextstat，部分系统需 root）",
-    )
 }
 
 /// 解析 `launchctl list` 输出。
@@ -1797,89 +1744,270 @@ fn op_service_list() -> String {
     }
 }
 
-/// 读取套接字/网络连接（`lsof -n -P -i`）。
+/// `socket.list` 的 libproc flavor：`PROC_PIDFDSOCKETINFO`（XNU `bsd/sys/proc_info.h`）。
+const PROC_PIDFDSOCKETINFO: i32 = 3;
+
+/// `SOCKINFO_IN`：非 TCP 的 IPv4/IPv6 套接字（UDP 等）。
+const SOCKINFO_IN: i32 = 1;
+
+/// `SOCKINFO_TCP`：TCP 套接字。
+const SOCKINFO_TCP: i32 = 2;
+
+/// `INI_IPV6`（同 `INP_IPV6`）：`insi_vflag` 的 IPv6 位。
+const INI_IPV6: u8 = 0x2;
+
+/// `struct proc_fileinfo`（24 字节）。
+#[repr(C)]
+struct ProcFileinfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: i64,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+/// `struct vinfo_stat`（136 字节）。
+#[repr(C)]
+struct VinfoStat {
+    vst_dev: u32,
+    vst_mode: u16,
+    vst_nlink: u16,
+    vst_ino: u64,
+    vst_uid: u32,
+    vst_gid: u32,
+    vst_atime: i64,
+    vst_atimensec: i64,
+    vst_mtime: i64,
+    vst_mtimensec: i64,
+    vst_ctime: i64,
+    vst_ctimensec: i64,
+    vst_birthtime: i64,
+    vst_birthtimensec: i64,
+    vst_size: i64,
+    vst_blocks: i64,
+    vst_blksize: i32,
+    vst_flags: u32,
+    vst_gen: u32,
+    vst_rdev: u32,
+    vst_qspare: [i64; 2],
+}
+
+/// `struct sockbuf_info`（24 字节）。
+#[repr(C)]
+struct SockbufInfo {
+    sbi_cc: u32,
+    sbi_hiwat: u32,
+    sbi_mbcnt: u32,
+    sbi_mbmax: u32,
+    sbi_lowat: u32,
+    sbi_flags: i16,
+    sbi_timeo: i16,
+}
+
+/// `struct in_sockinfo` 尾部的 IPv4 字段。
+#[repr(C)]
+struct InsiV4 {
+    in4_tos: u8,
+}
+
+/// `struct in_sockinfo` 尾部的 IPv6 字段。
+#[repr(C)]
+struct InsiV6 {
+    in6_hlim: u8,
+    in6_cksum: i32,
+    in6_ifindex: u16,
+    in6_hops: i16,
+}
+
+/// `struct in_sockinfo`（80 字节）。
+#[repr(C)]
+struct RawInSockinfo {
+    insi_fport: i32,
+    insi_lport: i32,
+    insi_gencnt: u64,
+    insi_flags: u32,
+    insi_flow: u32,
+    insi_vflag: u8,
+    insi_ip_ttl: u8,
+    rfu_1: u32,
+    insi_faddr: [u8; 16],
+    insi_laddr: [u8; 16],
+    insi_v4: InsiV4,
+    insi_v6: InsiV6,
+}
+
+/// `struct tcp_sockinfo`（120 字节）。
+#[repr(C)]
+struct RawTcpSockinfo {
+    tcpsi_ini: RawInSockinfo,
+    tcpsi_state: i32,
+    tcpsi_timer: [i32; 4],
+    tcpsi_mss: i32,
+    tcpsi_flags: u32,
+    rfu_1: u32,
+    tcpsi_tp: u64,
+}
+
+/// `struct socket_info`（768 字节；`soi_proto` 联合体按最大成员 528 字节占位）。
+#[repr(C)]
+struct RawSocketInfo {
+    soi_stat: VinfoStat,
+    soi_so: u64,
+    soi_pcb: u64,
+    soi_type: i32,
+    soi_protocol: i32,
+    soi_family: i32,
+    soi_options: i16,
+    soi_linger: i16,
+    soi_state: i16,
+    soi_qlen: i16,
+    soi_incqlen: i16,
+    soi_qlimit: i16,
+    soi_timeo: i16,
+    soi_error: u16,
+    soi_oobmark: u32,
+    soi_rcv: SockbufInfo,
+    soi_snd: SockbufInfo,
+    soi_kind: i32,
+    rfu_1: u32,
+    soi_proto: [u8; 528],
+}
+
+/// `struct socket_fdinfo`（792 字节）= `proc_fileinfo` + `socket_info`。
+#[repr(C)]
+struct RawSocketFdinfo {
+    pfi: ProcFileinfo,
+    psi: RawSocketInfo,
+}
+
+// 编译期校验布局与 XNU 头文件 sizeof 一致：字段/对齐写错会直接编译失败。
+const _: () = {
+    assert!(std::mem::size_of::<ProcFileinfo>() == 24);
+    assert!(std::mem::size_of::<VinfoStat>() == 136);
+    assert!(std::mem::size_of::<SockbufInfo>() == 24);
+    assert!(std::mem::size_of::<RawInSockinfo>() == 80);
+    assert!(std::mem::size_of::<RawTcpSockinfo>() == 120);
+    assert!(std::mem::size_of::<RawSocketInfo>() == 768);
+    assert!(std::mem::size_of::<RawSocketFdinfo>() == 792);
+};
+
+/// 把 `in_sockinfo` 的 16 字节地址字段转成文本。
 ///
-/// `lsof` 在"无匹配"时返回 1，因此这里不检查退出码，输出为空按正常空结果处理；
-/// 命令无法启动（未找到 lsof）才算失败。
+/// IPv4 存在 `in4in6_addr` 的末 4 字节（前 12 字节为填充）；IPv6 用全部 16 字节。
+fn sockaddr_text(addr: &[u8; 16], v6: bool) -> String {
+    if v6 {
+        std::net::Ipv6Addr::from(*addr).to_string()
+    } else {
+        format!("{}.{}.{}.{}", addr[12], addr[13], addr[14], addr[15])
+    }
+}
+
+/// `TSI_S_*`（TCP 状态码）转状态名。
+fn tcp_state_name(state: i32) -> &'static str {
+    match state {
+        0 => "CLOSED",
+        1 => "LISTEN",
+        2 => "SYN_SENT",
+        3 => "SYN_RECEIVED",
+        4 => "ESTABLISHED",
+        5 => "CLOSE_WAIT",
+        6 => "FIN_WAIT_1",
+        7 => "CLOSING",
+        8 => "LAST_ACK",
+        9 => "FIN_WAIT_2",
+        10 => "TIME_WAIT",
+        11 => "RESERVED",
+        _ => "UNKNOWN",
+    }
+}
+
+/// 用 libproc 原生枚举 TCP/UDP 套接字（取代 `lsof -n -P -i`）。
+///
+/// 对每个进程 `PROC_PIDLISTFDS` 取 fd 表，挑出 `PROX_FDTYPE_SOCKET`，
+/// 再 `PROC_PIDFDSOCKETINFO` 读 `struct socket_fdinfo`；仅保留 TCP/UDP
+/// （与 lsof `-i` 的覆盖面对齐）。无权读 fd 表的进程跳过（同 lsof 行为）。
 ///
 /// # 参数
 /// * `pid` - 可选进程 ID，给定时只列该进程
 ///
 /// # 返回值
-/// 套接字列表；lsof 无法启动时返回错误描述
-fn sockets(pid: Option<i32>) -> Result<Vec<SocketInfo>, String> {
-    let mut owned: Vec<String> = vec!["-n".to_string(), "-P".to_string(), "-i".to_string()];
-    if let Some(p) = pid {
-        owned.push("-p".to_string());
-        owned.push(p.to_string());
-    }
-    let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-    let output = run_command_raw("/usr/sbin/lsof", &refs)?;
-    Ok(parse_lsof(&String::from_utf8_lossy(&output.stdout)))
-}
-
-/// 从 `lsof -n -P -i` 的 NAME 列里抽出状态（括号内内容）。
-///
-/// # 参数
-/// * `name` - NAME 列文本
-///
-/// # 返回值
-/// 状态串；无括号时返回 `UNKNOWN`
-fn lsof_state(name: &str) -> String {
-    match (name.rfind('('), name.rfind(')')) {
-        (Some(open), Some(close)) if close > open => name[open + 1..close].to_string(),
-        _ => "UNKNOWN".to_string(),
-    }
-}
-
-/// 解析 `lsof -n -P -i` 输出。
-///
-/// 列：`COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME`。
-///
-/// # 参数
-/// * `text` - 命令输出
-///
-/// # 返回值
 /// 套接字列表
-fn parse_lsof(text: &str) -> Vec<SocketInfo> {
+fn sockets(pid: Option<i32>) -> Result<Vec<SocketInfo>, String> {
+    let pids: Vec<i32> = match pid {
+        Some(p) => vec![p],
+        None => common::sysinfo_processes().into_iter().map(|p| p.pid).collect(),
+    };
     let mut out = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 9 {
-            continue;
-        }
-        if parts[0] == "COMMAND" {
-            continue;
-        }
-        let base = match parts[7].to_ascii_uppercase().as_str() {
-            "TCP" => "tcp",
-            "UDP" => "udp",
-            _ => continue,
+    for p in pids {
+        let fds = match list_fds(p) {
+            Ok(v) => v,
+            Err(_) => continue,
         };
-        let protocol = if parts[4].eq_ignore_ascii_case("IPv6") {
-            format!("{}6", base)
-        } else {
-            base.to_string()
-        };
-        let name = parts[8..].join(" ");
-        let (local, remote) = match name.split_once("->") {
-            Some((l, r)) => (l.trim().to_string(), Some(r.trim().to_string())),
-            None => (name.trim().to_string(), None),
-        };
-        if local.is_empty() {
-            continue;
+        for (fd, fdtype) in fds {
+            if fdtype as i32 != libc::PROX_FDTYPE_SOCKET {
+                continue;
+            }
+            let mut info: RawSocketFdinfo = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::proc_pidfdinfo(
+                    p,
+                    fd,
+                    PROC_PIDFDSOCKETINFO,
+                    &mut info as *mut RawSocketFdinfo as *mut libc::c_void,
+                    std::mem::size_of::<RawSocketFdinfo>() as i32,
+                )
+            };
+            if rc <= 0 {
+                continue;
+            }
+            let psi = &info.psi;
+            let (proto_base, state, insi): (&str, String, &RawInSockinfo) = match psi.soi_kind {
+                SOCKINFO_TCP => {
+                    let tcp = unsafe { &*(psi.soi_proto.as_ptr() as *const RawTcpSockinfo) };
+                    (
+                        "tcp",
+                        tcp_state_name(tcp.tcpsi_state).to_string(),
+                        &tcp.tcpsi_ini,
+                    )
+                }
+                SOCKINFO_IN => {
+                    // 非 TCP 的 IP 套接字（UDP 等）；lsof -i 只列 TCP/UDP，其余协议跳过
+                    if psi.soi_protocol != 17 {
+                        continue;
+                    }
+                    (
+                        "udp",
+                        "UNKNOWN".to_string(),
+                        unsafe { &*(psi.soi_proto.as_ptr() as *const RawInSockinfo) },
+                    )
+                }
+                _ => continue,
+            };
+            let v6 = (insi.insi_vflag & INI_IPV6) != 0;
+            let protocol = if v6 {
+                format!("{}6", proto_base)
+            } else {
+                proto_base.to_string()
+            };
+            let lport = u16::from_be(insi.insi_lport as u16);
+            let fport = u16::from_be(insi.insi_fport as u16);
+            let local = format!("{}:{}", sockaddr_text(&insi.insi_laddr, v6), lport);
+            let remote = if fport == 0 || insi.insi_faddr == [0u8; 16] {
+                None
+            } else {
+                Some(format!("{}:{}", sockaddr_text(&insi.insi_faddr, v6), fport))
+            };
+            out.push(SocketInfo {
+                protocol,
+                local,
+                remote,
+                state,
+                pid: Some(p),
+                inode: Some(psi.soi_stat.vst_ino),
+            });
         }
-        out.push(SocketInfo {
-            protocol,
-            local,
-            remote,
-            state: lsof_state(&name),
-            pid: parts[1].parse::<i32>().ok(),
-            // lsof 的 DEVICE 列不是 inode，留空而不是填错
-            inode: None,
-        });
     }
-    out
+    Ok(out)
 }
 
 /// `socket.list`：套接字/网络连接。

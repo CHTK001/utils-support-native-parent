@@ -370,6 +370,42 @@ jobs:
                   print("ASSERT FAIL 内核栈未被显式拒绝")
                   failures += 1
 
+          # --- 5b) Linux / macOS 平台采集 op 的功能断言 ---
+          # 去外部命令改动需在真实 runner 上验证真的能取回数据（不只是编译通过）：
+          #   macOS: kernel.modules(KextManager) / socket.list(libproc) ，
+          #          以及保留命令实现的 memory.modules / service.list 回归检查；
+          #   Linux: service.list(libsystemd sd-bus) —— 覆盖 dlopen + 变参 D-Bus 读取。
+          if expect_platform == "macos":
+              plat_ops = [
+                  ("kernel.modules", 1, "name"),
+                  ("socket.list", 1, "local"),
+                  ("memory.modules", 0, None),
+                  ("service.list", 1, "name"),
+              ]
+          elif expect_platform == "linux":
+              plat_ops = [("service.list", 1, "name")]
+          else:
+              plat_ops = []
+          for op, min_n, field in plat_ops:
+              p = lib.sysinformer_call(op.encode(), b"{}")
+              raw = ctypes.cast(p, ctypes.c_char_p).value.decode("utf-8", "replace")
+              lib.sysinformer_free_string(p)
+              e = json.loads(raw)
+              if e.get("ok") is not True:
+                  print(f"ASSERT FAIL {op} ok != true: {e.get('error')}")
+                  failures += 1
+                  continue
+              data = e.get("data") or []
+              if len(data) < min_n:
+                  print(f"ASSERT FAIL {op} 只返回 {len(data)} 条（期望 >= {min_n}）")
+                  failures += 1
+                  continue
+              if field and not all(d.get(field) is not None for d in data[:10]):
+                  print(f"ASSERT FAIL {op} 有项缺少字段 {field}")
+                  failures += 1
+                  continue
+              print(f"ASSERT ok   {op} -> {len(data)} 条")
+
           # --- 6) perf.snapshot（主机性能扩展快照，四平台同一套 JSON 契约）---
           # 在 Windows / Linux / macOS(Intel + ARM) 四个真实 runner 上运行各自的
           # perf_windows.rs / perf_linux.rs / perf_macos.rs 实现并打印关键读数，
