@@ -41,13 +41,15 @@
 
 ## 5. 任务：进行中
 
-- 刷新 `src/ci-fixture/utils-support-common-starter-4.0.0.51.jar/.pom`（2026-12-25）：`native-java-compile` 连续失败的真因是夹具 jar 为 12-01 旧构建（6,239,045B / 3397 条目，缺 `com/chua/common/support/network/client/Client.class`），而本机同版本已是 7,585,824B / 4073 条目。已用本地 Maven 仓逐字节一致的构件替换夹具（jar SHA256 `322D81D0…F53F`、pom `DC5013E9…0916`）；本机 `mvn -B -ntp -DskipTests clean compile` BUILD SUCCESS（01:14min），夹具契约类检查 `FIXTURE_CONTRACT_CLASSES_OK checked=72`。待下一轮 Actions 复验。
+- 暂无
 
 ## 6. 任务：未完成
 
 - 暂无
 
 ## 7. 上下文说明（大任务后必更新）
+
+- `native-java-compile` 夹具链：本模块 `src/ci-fixture/` 提供 `native-parent` 全反应堆编译所需的 `com.chua` 契约夹具（`utils-support-common-starter` + `osgi-bundle` + `crawler` + 父链 pom），版本跟随根 pom 的 `<utils.version>`。**升级 utils.version 或 common-starter 增删契约类时必须同步刷新夹具**，否则 CI 会以「找不到符号」形式失败且 GitHub 日志下载受权限限制、难以定位（2026-12-25 实测：夹具 jar 停在 12-01 旧构建 6,239,045B / 3397 条目、缺 `com/chua/common/support/network/client/Client.class`，导致 `native-smb` 编译失败；换成与本机 Maven 仓逐字节一致的 7,585,824B / 4073 条目后 Actions run `51738478904` 全绿）。诊断手段：`native-java-compile.yml` 已改为把 `/tmp/err-real.txt` 的实质错误行写进 Step Summary 与逐行 error annotation，无需 job log 下载权限即可读。
 
 - 关键类/入口：SysInformerSpiImpl
 - 当前有效口径：SPI 口径：ServiceProvider + META-INF/extensions 索引 + @Spi，名称规范化大写（全局 §SPI 口径）；直接依赖 1 个内部模块
