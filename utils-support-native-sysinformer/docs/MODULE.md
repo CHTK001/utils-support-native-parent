@@ -41,7 +41,7 @@
 
 ## 5. 任务：进行中
 
-- 暂无
+- 刷新 `src/ci-fixture/utils-support-common-starter-4.0.0.51.jar/.pom`（2026-12-25）：`native-java-compile` 连续失败的真因是夹具 jar 为 12-01 旧构建（6,239,045B / 3397 条目，缺 `com/chua/common/support/network/client/Client.class`），而本机同版本已是 7,585,824B / 4073 条目。已用本地 Maven 仓逐字节一致的构件替换夹具（jar SHA256 `322D81D0…F53F`、pom `DC5013E9…0916`）；本机 `mvn -B -ntp -DskipTests clean compile` BUILD SUCCESS（01:14min），夹具契约类检查 `FIXTURE_CONTRACT_CLASSES_OK checked=72`。待下一轮 Actions 复验。
 
 ## 6. 任务：未完成
 

@@ -14,6 +14,9 @@
     <description>核心基础包：工具类、接口、SPI</description>
     <properties>
         <maven.compiler.parameters>true</maven.compiler.parameters>
+        <!-- 根 POM 默认 skipTests=true，本模块需要执行单元测试，必须显式关闭跳过 -->
+        <maven.test.skip>false</maven.test.skip>
+        <skipTests>false</skipTests>
     </properties>
     <build>
         <plugins>
@@ -63,16 +66,26 @@
                     </annotationProcessorPaths>
                 </configuration>
             </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- 根 POM 默认 skipTests=true，本模块需要执行单元测试，必须显式关闭跳过 -->
+                    <skipTests>false</skipTests>
+                    <skipExec>false</skipExec>
+                    <!-- 客户端库存在非守护线程，测试完成后强制回收 fork 进程 -->
+                    <forkedProcessExitTimeoutInSeconds>15</forkedProcessExitTimeoutInSeconds>
+                    <surefire.timeout>120</surefire.timeout>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
     <dependencies>
-        <!-- OSGi 插件契约（BundleApplication / BundleContext / OsgiLauncher 等）位于
-             utils-support-osgi-bundle-starter（零依赖契约模块，本模块经 OsgiServiceResolver
-             等引用这些契约，依赖方向 common -> osgi-bundle，不构成环） -->
+        <!-- 自有 AST 解析门户默认 SQL 解析器（JSqlParser 5.4，版本由根 POM dependencyManagement 单源管理）：
+             解析 SQL 文本为自有 AST，参数占位保留为 AstExpr.Parameter，不代回字面量 -->
         <dependency>
-            <groupId>com.chua</groupId>
-            <artifactId>utils-support-osgi-bundle-starter</artifactId>
-            <version>${project.version}</version>
+            <groupId>com.github.jsqlparser</groupId>
+            <artifactId>jsqlparser</artifactId>
         </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
@@ -82,34 +95,67 @@
             <groupId>com.google.guava</groupId>
             <artifactId>guava</artifactId>
         </dependency>
-        <!--
-            Eclipse Collections：collection.wrap 包的默认集合后端（降低内存）。
-            作为普通依赖引入，保证默认可解析；若下游显式排除，后端 SPI 会自动回退 JDK 实现。
-            api 由 eclipse-collections 传递提供，无需重复声明。
-        -->
-        <dependency>
-            <groupId>org.eclipse.collections</groupId>
-            <artifactId>eclipse-collections</artifactId>
-        </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
         </dependency>
+
         <dependency>
             <groupId>com.fasterxml.jackson.datatype</groupId>
             <artifactId>jackson-datatype-jsr310</artifactId>
         </dependency>
+
         <dependency>
             <groupId>io.projectreactor</groupId>
             <artifactId>reactor-core</artifactId>
         </dependency>
         <!--
-            zip4j：ZipExtractor（Extractor SPI 的 "zip" 唯一实现）用于解压，
-            支持带密码保护的 ZIP。版本由根 POM dependencyManagement 统一管理。
+            ZIP 解压/打包内核（ZipExtractor + ...extractor.zip.*）为自研纯 JDK 实现：
+            store/deflate、ZipCrypto、WinZip AES、Zip64、分卷、压缩等级，运行期不引任何三方压缩库；
+            zip4j 只在测试作用域做互操作夹具（ZipSelfTest）。
+        -->
+
+        <!--
+            单元测试：JUnit 5。版本由根 POM 导入的 spring-boot-dependencies BOM 托管，不写 inline 版本。
+        -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!--
+            单元测试互操作夹具：zip4j 只用于「它写的包我们能读、我们写的包它能读」的 A/B 校验；
+            commons-compress 只用于生成 bzip2 夹具（自研实现不含压缩方向）。两者都是 test 作用域，
+            运行期不依赖（自研 zip/bzip2 内核零三方依赖）。
         -->
         <dependency>
             <groupId>net.lingala.zip4j</groupId>
             <artifactId>zip4j</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-compress</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!--
+            单元测试：备份/恢复用例需要 H2 内存库驱动（jdbc:h2:mem:）。仅 test scope，
+            生产模块不携带 H2；版本由根 POM dependencyManagement 单源管理。
+        -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!--
+            单元测试：恢复预检 dryRun 用例需要 SQLite 驱动（jdbc:sqlite:）。仅 test scope，
+            生产模块不携带 SQLite；版本由根 POM dependencyManagement 单源管理。
+        -->
+        <dependency>
+            <groupId>org.xerial</groupId>
+            <artifactId>sqlite-jdbc</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 </project>
