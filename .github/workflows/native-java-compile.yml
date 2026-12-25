@@ -352,7 +352,38 @@ jobs:
             exit 0
           fi
 
-          echo "::error title=Java 编译失败（非依赖解析问题）::请看 /tmp/mvn.log"
+          # 公开实质错误：job log 的下载需要仓库读权限，匿名/无凭据时拿不到全文；
+          # 只写 “请看 /tmp/mvn.log” 等于没有信息（本轮实测就是这样丢了线索）。
+          # 这里把已剔除 Maven 样板行的 err-real.txt 逐行写成 error annotation。
+          {
+            echo '### 全反应堆编译实质错误'
+            echo '```'
+            cat /tmp/err-real.txt
+            echo '```'
+            echo '### Maven 日志末尾 40 行'
+            echo '```'
+            tail -40 /tmp/mvn.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          CHUNK=$(mktemp)
+          awk 'NF' /tmp/err-real.txt > "$CHUNK" || true
+          IDX=0
+          while IFS= read -r line; do
+            IDX=$((IDX + 1))
+            if [ "$IDX" -gt 10 ]; then
+              break
+            fi
+            MSG=$(printf '%s' "$line" | tr '\t' ' ' \
+              | sed 's/%/%25/g; s/:/%3A/g; s/,/%2C/g')
+            echo "::error title=Java 编译实质错误 #${IDX}::$MSG"
+          done < "$CHUNK"
+          rm -f "$CHUNK"
+
+          if [ ! -s /tmp/err-real.txt ]; then
+            echo "::warning title=未捕获实质错误行::下面直接打印 /tmp/mvn.log 末尾 200 行"
+            tail -200 /tmp/mvn.log
+          fi
           tail -40 /tmp/mvn.log
           exit 1
 
