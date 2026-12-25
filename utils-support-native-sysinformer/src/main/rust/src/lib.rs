@@ -26,6 +26,11 @@ mod model;
 /// 跨平台基线（sysinfo）。
 mod common;
 
+/// SMBIOS 结构表解析（Linux `/sys/firmware/dmi/tables/DMI` 与 macOS Intel `AppleSMBIOS` 共用）。
+/// 仅 Linux/macOS 目标参与构建；`test` 下也编译以便离线单测锁死偏移。
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+mod smbios;
+
 /// 主机性能扩展快照（`perf.snapshot`）：公共模型 + 工具（三平台共用）。
 mod perf;
 

@@ -2857,6 +2857,7 @@ fn events_stop() {
 ///
 /// `/sys/firmware/dmi/tables/DMI` 是内核导出的原始 SMBIOS 结构表，逐条扫描
 /// type 17（Memory Device）即可。需要 root（该文件通常权限 0400）。
+/// 解析逻辑与 macOS Intel 的 `AppleSMBIOS` 表共用 `crate::smbios`。
 ///
 /// # 返回值
 /// 内存条列表
@@ -2868,120 +2869,13 @@ fn memory_modules() -> Result<Vec<MemoryModule>, String> {
         )
     })?;
 
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 4 <= raw.len() {
-        let stype = raw[off];
-        let slen = raw[off + 1] as usize;
-        if slen < 4 || off + slen > raw.len() {
-            break;
-        }
-        // 结构体之后是字符串区。按 SMBIOS 规范：字符串区以**双 NUL** 结束；
-        // 若没有字符串，格式化区之后**紧跟**两个 NUL，下一结构在 +2 处。
-        //
-        // 曾写成"若 raw[next]==0 则 next += 1"，只跳过一个 NUL，于是把第二个 NUL
-        // 当成下一个结构的起始，解析出 type=0 len=3 之类的垃圾并提前终止——
-        // 真实症状是"在 off=820 处结构长度异常"，且后面可能存在的 type 17 被整段漏掉。
-        // 这是 off-by-one，编译与类型检查都发现不了，只有拿真实 DMI 表跑才暴露。
-        let mut next = off + slen;
-        if next + 1 < raw.len() && raw[next] == 0 && raw[next + 1] == 0 {
-            next += 2;
-        } else {
-            while next + 1 < raw.len() && !(raw[next] == 0 && raw[next + 1] == 0) {
-                next += 1;
-            }
-            next = (next + 2).min(raw.len());
-        }
-        let strbase = off + slen;
-
-        if stype == 17 && slen >= 0x15 {
-            // Type 17 关键字段偏移（SMBIOS 规范）：
-            //   0x06 Size（bit15 为 1 时单位是 KB，否则 MB）
-            //   0x0A Device Locator（字符串索引）
-            //   0x0C Memory Type
-            //   0x15 Speed（MT/s）
-            //   0x17 Manufacturer（字符串索引）
-            //   0x18 Serial Number（字符串索引）
-            let size_raw = u16::from_le_bytes([raw[off + 0x06], raw[off + 0x07]]);
-            let capacity = if size_raw == 0 || size_raw == 0xFFFF {
-                None
-            } else if (size_raw & 0x8000) != 0 {
-                Some((size_raw & 0x7FFF) as u64 * 1024)
-            } else {
-                Some(size_raw as u64 * 1024 * 1024)
-            };
-            let mem_type = match raw[off + 0x0C] {
-                0x18 => Some("DDR3".to_string()),
-                0x1A => Some("DDR4".to_string()),
-                0x22 => Some("DDR5".to_string()),
-                0x14 => Some("DDR2".to_string()),
-                _ => None,
-            };
-            let speed = if slen >= 0x18 {
-                let s = u16::from_le_bytes([raw[off + 0x15], raw[off + 0x16]]);
-                if s == 0 || s == 0xFFFF { None } else { Some(s as u32) }
-            } else {
-                None
-            };
-            let idx_loc = raw[off + 0x0A] as usize;
-            let idx_man = if slen > 0x17 { raw[off + 0x17] as usize } else { 0 };
-            let idx_ser = if slen > 0x18 { raw[off + 0x18] as usize } else { 0 };
-            // 容量为空的条目是空插槽，跳过而不是记为 0
-            if let Some(cap) = capacity {
-                out.push(MemoryModule {
-                    slot: smbios_string(&raw, strbase, idx_loc)
-                        .unwrap_or_else(|| format!("slot{}", out.len())),
-                    capacity: cap,
-                    memory_type: mem_type,
-                    speed_mhz: speed,
-                    manufacturer: smbios_string(&raw, strbase, idx_man),
-                    serial: smbios_string(&raw, strbase, idx_ser),
-                });
-            }
-        }
-        if next <= off {
-            break;
-        }
-        off = next;
-    }
-
+    let out = crate::smbios::memory_modules_from_table(&raw);
     if out.is_empty() {
         return Err(
             "DMI 表中没有已安装的内存条记录；虚拟机与容器里通常没有该表".to_string(),
         );
     }
     Ok(out)
-}
-
-/// 从 SMBIOS 字符串区按 1 起的索引取字符串。
-///
-/// # 参数
-/// * `raw` - 整个 DMI 表
-/// * `strbase` - 该结构的字符串区起点
-/// * `idx` - 1 起的索引，0 表示无
-///
-/// # 返回值
-/// 字符串；索引无效或内容为空时返回 None
-fn smbios_string(raw: &[u8], strbase: usize, idx: usize) -> Option<String> {
-    if idx == 0 {
-        return None;
-    }
-    let mut cur = 1usize;
-    let mut p = strbase;
-    while p < raw.len() {
-        let end = raw[p..].iter().position(|c| *c == 0).map(|x| p + x)?;
-        if cur == idx {
-            let s = String::from_utf8_lossy(&raw[p..end]).trim().to_string();
-            return if s.is_empty() { None } else { Some(s) };
-        }
-        // 双 NUL 表示字符串区结束
-        if end + 1 >= raw.len() || raw[end + 1] == 0 {
-            return None;
-        }
-        p = end + 1;
-        cur += 1;
-    }
-    None
 }
 
 /// Linux 侧的进程列表：过滤掉 sysinfo 混进来的**用户线程**。

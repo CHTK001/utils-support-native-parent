@@ -373,7 +373,8 @@ jobs:
           # --- 5b) Linux / macOS 平台采集 op 的功能断言 ---
           # 去外部命令改动需在真实 runner 上验证真的能取回数据（不只是编译通过）：
           #   macOS: kernel.modules(KextManager) / socket.list(libproc) /
-          #          memory.modules(sysctl hw.memsize) / service.list(launchd plist + libproc)，
+          #          memory.modules(IORegistry AppleSMBIOS 的 SMBIOS Type 17，回退 sysctl hw.memsize) /
+          #          service.list(launchd plist + libproc)，
           #          全部进程内直调、零子进程；
           #   Linux: service.list(libsystemd sd-bus) —— 覆盖 dlopen + 变参 D-Bus 读取。
           if expect_platform == "macos":
@@ -412,8 +413,9 @@ jobs:
               print(f"ASSERT ok   {op} -> {len(data)} 条")
 
           # macOS 两个原生化 op 的契约断言（上面已验 ok=true，这里验数据形状）：
-          #   memory.modules  —— x86_64 返回单条聚合(slot="Memory", capacity=hw.memsize>0)；
-          #                      arm64 统一内存返回空表（system_profiler 同样无内存条）
+          #   memory.modules  —— x86_64 读 IORegistry AppleSMBIOS 的 SMBIOS Type 17，返回逐槽位
+          #                      真实记录（slot 非空、capacity>0；无该节点时回退单条聚合 slot="Memory"）；
+          #                      arm64 统一内存无 SMBIOS 节点，返回空表
           #   service.list    —— launchd 作业 plist 原生枚举：条数够多、每条字段取值合法、
           #                      至少一条带 binary_path（证明确实解析了 plist 内容）
           if expect_platform == "macos":
@@ -428,11 +430,11 @@ jobs:
                   print(f"ASSERT FAIL memory.modules ok != true: {em.get('error')}")
                   failures += 1
               elif mach == "x86_64":
-                  if len(md) >= 1 and md[0].get("slot") == "Memory" and (md[0].get("capacity") or 0) > 0:
-                      print(f"ASSERT ok   memory.modules(x86_64 聚合) slot={md[0].get('slot')} capacity={md[0].get('capacity')}")
+                  if len(md) >= 1 and all(d.get("slot") and (d.get("capacity") or 0) > 0 for d in md):
+                      print(f"ASSERT ok   memory.modules(x86_64 SMBIOS) n={len(md)} 首条={md[0]}")
                   else:
-                      print(f"::error title=sysinformer-memory.modules::x86_64 聚合条目缺失/无效: {repr(md[:2])[:200]}")
-                      print(f"ASSERT FAIL memory.modules x86_64 聚合条目无效: {repr(md[:2])[:200]}")
+                      print(f"::error title=sysinformer-memory.modules::x86_64 内存条条目缺失/无效: {repr(md[:2])[:200]}")
+                      print(f"ASSERT FAIL memory.modules x86_64 条目无效: {repr(md[:2])[:200]}")
                       failures += 1
               else:
                   if len(md) == 0:

@@ -1462,19 +1462,27 @@ fn sysctl_u64_value(key: &str) -> Option<u64> {
 
 /// `memory.modules`：物理内存条（纯原生，不启 `system_profiler` 子进程）。
 ///
-/// macOS 没有公开的原生 DIMM/SPD 接口：`system_profiler SPMemoryDataType` 在 Intel 机型上
-/// 经私有 SMBus 读 SPD。彻底去外部命令后只用内核权威值 `sysctl hw.memsize`：
-///
-/// * Apple Silicon（`aarch64`，统一内存、无独立内存条）——返回空列表
-///   （与改造前解析 `system_profiler` 输出的结果一致，属正常结果）；
-/// * Intel（`x86_64`）——拿不到逐槽位/型号/频率/序列号，**不猜测**：返回单条聚合项
-///   （`slot = "Memory"`、`capacity = hw.memsize`，其余字段 `None`），容量仍可用。
+/// 数据源优先级：
+/// 1. **SMBIOS Type 17**：Intel Mac（含虚拟机）上 IORegistry 的 `AppleSMBIOS` 节点把固件
+///    SMBIOS 表原样导出为 `SMBIOS` data 属性，用户态可读（见 `perf_macos_iokit::smbios_table`），
+///    交给 `crate::smbios::memory_modules_from_table` 解析，得到逐槽位的
+///    容量 / 类型 / 频率 / 厂商 / 序列号——与 `system_profiler SPMemoryDataType` 同源、零子进程。
+/// 2. 无该节点（Apple Silicon 统一内存，或极少数不发布 SMBIOS 的机型）时降级：
+///    * `aarch64`（Apple Silicon，统一内存、无独立内存条）→ 返回空列表（属正常结果）；
+///    * `x86_64` 且确实拿不到 SMBIOS 表 → 返回单条聚合项（`slot = "Memory"`、
+///      `capacity = sysctl hw.memsize`，其余字段 `None`），不猜型号/频率/序列号。
 ///
 /// # 返回值
-/// [`MemoryModule`] 列表的 JSON 信封；`hw.memsize` 读不到时返回错误信封
+/// [`MemoryModule`] 列表的 JSON 信封；连 `hw.memsize` 都读不到时返回错误信封
 fn op_memory_modules() -> String {
+    if let Some(raw) = crate::perf_macos_iokit::smbios_table() {
+        let mods = crate::smbios::memory_modules_from_table(&raw);
+        if !mods.is_empty() {
+            return ok_json(mods);
+        }
+    }
     let Some(total) = sysctl_u64_value("hw.memsize").filter(|v| *v > 0) else {
-        return err_json("读取 sysctl hw.memsize 失败，无法获取物理内存总量");
+        return err_json("既无 SMBIOS Type 17 记录（AppleSMBIOS 节点缺失或表内无内存设备），读取 sysctl hw.memsize 也失败");
     };
     if cfg!(target_arch = "aarch64") {
         return ok_json(Vec::<MemoryModule>::new());
@@ -1552,6 +1560,9 @@ fn launchd_plist_dirs() -> Vec<std::path::PathBuf> {
     for d in [
         "/Library/LaunchAgents",
         "/Library/LaunchDaemons",
+        // macOS 13+ 系统内容卷把部分 Apple 自带作业放在 /Library/Apple 下（实测各有数条 plist）
+        "/Library/Apple/System/Library/LaunchAgents",
+        "/Library/Apple/System/Library/LaunchDaemons",
         "/System/Library/LaunchAgents",
         "/System/Library/LaunchDaemons",
     ] {

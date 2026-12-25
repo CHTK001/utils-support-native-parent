@@ -78,7 +78,7 @@ utils-support-native-sysinformer-java8/     Java 8 JNA 绑定（独立模块）
 | `service.list` | — | 服务列表（systemd / launchd / SCM） | — |
 | `gpu.list` | — | GPU 适配器（厂商由 PCI VEN_ 判定） | — |
 | `sensor.list` | — | 温度/风扇/电压。**平台上读不到传感器时返回 `ok=false` 并给出原因**（不是空列表），详见下表后的说明 | 见下 |
-| `memory.modules` | — | 物理内存条（DDR4/2666MHz/Kingston…）。macOS 无公开 DIMM/SPD 原生接口：Intel 仅返回单条总容量聚合项（`slot="Memory"`），Apple Silicon 统一内存返回空列表（详见下文 macOS 边界） | Win WMI / Linux DMI 需 root |
+| `memory.modules` | — | 物理内存条（DDR4/2666MHz/Kingston…）。macOS 零子进程：Intel 读 IORegistry `AppleSMBIOS` 节点导出的 SMBIOS 表解析 Type 17（逐槽位容量/类型/频率/厂商/序列号），无该节点或表内无记录时回退单条聚合（`slot="Memory"`，容量=`sysctl hw.memsize`）；Apple Silicon 统一内存返回空列表（详见下文 macOS 边界） | Win WMI / Linux DMI 需 root；macOS 无需 root |
 | `battery.list` | — | 电池列表（名称、百分比、状态、剩余/充满时间）。**无电池设备返回空列表**，不是错误 | — |
 | `perf.snapshot` | — | 主机性能扩展快照（性能页专用，字段与 Java `PerfSnapshotVO` 同名 camelCase）：CPU 规格/频率/温度/功耗（Linux RAPL、macOS powermetrics）/指令集/每核使用率、内存构成、物理磁盘（介质/总线/分区表/卷/SMART/吞吐/累计）、GPU（厂商/驱动/占用/显存/温度/风扇/功耗/频率/引擎）、电池（容量/循环/温度/化学）、网卡吞吐。三平台同一套契约，**取不到即 `null`、不填 0 冒充** | Windows WMI 需可用（部分计数需管理员）；Linux 可选 `smartctl`/`nvidia-smi`/`lsblk`；macOS 用系统自带命令，`powermetrics` 仅 root |
 
@@ -245,7 +245,7 @@ Linux `/proc/stat`），见 `tools/sysinformer-accept/cpu_accuracy.py`。
 | 服务 | ✅ SCM | ✅ systemd | ✅ launchd |
 | GPU | ✅ 仅适配器 | ✅ 使用率/显存 | ✅ ioreg |
 | 传感器 | ⚠️ 取决于 BIOS | ✅ hwmon | ❌ AppleSMC 私有 |
-| 内存条 | ✅ WMI | ✅ DMI（需 root）| ⚠️ 仅总容量（无公开 DIMM/SPD 接口）|
+| 内存条 | ✅ WMI | ✅ DMI（需 root）| ✅ SMBIOS Type 17（IOKit `AppleSMBIOS`，Intel；AS 无内存条返回空表）|
 | 动作 | ✅ 5 种 | ✅ 5 种 | ⚠️ 4 种（无亲和性）|
 | **事件驱动** | ✅ ETW | ✅ netlink | ❌ 需 entitlement |
 
@@ -262,7 +262,9 @@ Linux `/proc/stat`），见 `tools/sysinformer-accept/cpu_accuracy.py`。
 - 最强的一档：`/proc` + `/sys` 覆盖几乎全部，**内核栈用户态可读**（`/proc/PID/stack`，需 root）。
 - 事件驱动走 netlink proc connector（`CN_IDX_PROC`），需 root 或 `CAP_NET_ADMIN`。
 - `memory.modules` 直接解析内核导出的 SMBIOS 表 `/sys/firmware/dmi/tables/DMI`，
-  **不依赖 dmidecode**。
+  **不依赖 dmidecode**。Type 17 解析逻辑与 macOS 共用 `src/rust/src/smbios.rs`
+  （偏移 `0x0C`/`0x10`/`0x12`/`0x15`/`0x17`/`0x18`/`0x1C`，按 DMTF SMBIOS Spec，有合成表单测锁死；
+  旧实现曾把偏移整体写错 6 字节，导致真实表上已安装内存条被当成 `Size=0xFFFF` 全部跳过）。
 
 **macOS**（受 SIP 限制，三平台里最弱）
 - 读**其它进程**的镜像/映射/栈需 `task_for_pid`，受 SIP 与代码签名限制 → 返回明确原因。
@@ -271,16 +273,19 @@ Linux `/proc/stat`），见 `tools/sysinformer-accept/cpu_accuracy.py`。
   批准的签名应用。代码里写明"**不以轮询伪装成事件**"。
 - **零子进程**：macOS 实现不再启动任何命令行工具（无 `system_profiler` / `launchctl` / `ioreg` 等）。
   - `service.list` 原生枚举 launchd 作业定义 plist（`~/Library/LaunchAgents`、`/Library/LaunchAgents`、
-    `/Library/LaunchDaemons`、`/System/Library/LaunchAgents`、`/System/Library/LaunchDaemons`），
+    `/Library/LaunchDaemons`、`/Library/Apple/System/Library/LaunchAgents`、
+    `/Library/Apple/System/Library/LaunchDaemons`、`/System/Library/LaunchAgents`、`/System/Library/LaunchDaemons`），
     由 CoreFoundation `CFPropertyListCreateWithData` 解析（XML/二进制通吃）取
     `Label` / `Program` / `ProgramArguments[0]` / `UserName` / `Disabled` / `RunAtLoad` / `KeepAlive`；
     运行态用 libproc（`proc_listpids` + `proc_pidpath`）按可执行路径精确匹配进程得到 pid。
     局限（不猜测）：`launchctl list` 走 launchd 私有 XPC 协议无法调用 → 无 plist 的匿名作业不在列表内；
     解释器（`/bin/sh` 等）启动的作业不做 pid 匹配；`start_type` 按
     `Disabled`→disabled、`RunAtLoad|KeepAlive`→auto、其余→manual 归类。
-  - `memory.modules` 没有公开的 DIMM/SPD 原生接口（`system_profiler` 在 Intel 上走私有 SMBus）：
-    Intel 返回单条聚合项（`slot="Memory"`、`capacity=hw.memsize`，型号/频率/厂商/序列号均为 `null`，
-    不猜测）；Apple Silicon 统一内存返回空列表。
+  - `memory.modules` 读 IORegistry 中 `AppleSMBIOS` 节点导出的原始 SMBIOS 表（`SMBIOS` data 属性），
+    用与 Linux 同一套 `crate::smbios` 解析 Type 17，得到逐槽位的容量 / 类型 / 频率 / 厂商 / 序列号
+    （与 `system_profiler SPMemoryDataType` 同源，零子进程）。Apple Silicon 无 SMBIOS 节点：
+    返回空表（统一内存无独立内存条）；Intel 若确无该节点/表内无记录，回退单条聚合
+    （`slot="Memory"`、`capacity=hw.memsize`，其余 `null`，不猜测）。
 
 ---
 

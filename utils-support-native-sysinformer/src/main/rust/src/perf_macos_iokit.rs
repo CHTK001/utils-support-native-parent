@@ -47,6 +47,9 @@ extern "C" {
     fn CFDictionaryGetValue(the_dict: CFTypeRef, key: *const c_void) -> CFTypeRef;
     fn CFDictionaryGetCount(the_dict: CFTypeRef) -> CFIndex;
     fn CFDictionaryGetKeysAndValues(the_dict: CFTypeRef, keys: *mut CFTypeRef, values: *mut CFTypeRef);
+    fn CFDataGetTypeID() -> CFTypeID;
+    fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
+    fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
     fn CFNumberGetValue(number: CFTypeRef, the_type: CFIndex, value_ptr: *mut c_void) -> u8;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
     fn CFURLCopyFileSystemPath(an_url: CFTypeRef, path_style: CFIndex) -> CFTypeRef;
@@ -1006,4 +1009,38 @@ pub(crate) fn loaded_kexts() -> Result<Vec<LoadedKext>, String> {
         });
     }
     Ok(out)
+}
+
+/// 取 IORegistry 中 `AppleSMBIOS` 节点发布的原始 SMBIOS 结构表（`SMBIOS` 属性，CFData）。
+///
+/// Intel Mac（含 VMware/Veertu 虚拟机）上 `com.apple.driver.AppleSMBIOS` 会把固件的
+/// SMBIOS 结构表（Type 0/1/16/17/…）原样导出为该节点的一个 data 属性，用户态可读——
+/// 这是 macOS 上**不启子进程**就能拿到物理内存条（Type 17）的公开读取路径，
+/// 取代 `system_profiler SPMemoryDataType`。Apple Silicon 没有该节点 → 返回 `None`。
+///
+/// # 返回值
+/// 结构表原始字节；无节点 / 无该属性 / 非 CFData 时返回 `None`
+pub(crate) fn smbios_table() -> Option<Vec<u8>> {
+    for svc in matching("AppleSMBIOS") {
+        let Some(props) = svc.props() else { continue };
+        let v = dict_get(props.p(), "SMBIOS");
+        if v.is_null() {
+            continue;
+        }
+        unsafe {
+            if CFGetTypeID(v) != CFDataGetTypeID() {
+                continue;
+            }
+            let len = CFDataGetLength(v);
+            if len <= 0 {
+                continue;
+            }
+            let p = CFDataGetBytePtr(v);
+            if p.is_null() {
+                continue;
+            }
+            return Some(std::slice::from_raw_parts(p, len as usize).to_vec());
+        }
+    }
+    None
 }
